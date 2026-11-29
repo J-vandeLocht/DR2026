@@ -56,10 +56,12 @@ blacked out; also logged to TensorBoard as `val/best_masked`).
 | `sweep.py` | `python -m monai_preproc.sweep --out_dir results/monai_sweep` — trains+evaluates every grid config, writes `sweep_results.csv`, `pareto.csv`, `overview.png` |
 | `vis_seg.py` | `python -m monai_preproc.vis_seg --config NAME --folds 0 1` — per-fold val prediction figures (input | GT | pred | TP/FP/FN + fitted ellipses) |
 | `eval_cc.py` | `python -m monai_preproc.eval_cc --sweep_csv results/monai_sweep_full5/sweep_results.csv` — re-evaluates every swept config three ways: normal (thr 0.5), largest-connected-component (as during extraction, imported from `informative_frames.crop_frames`), and ellipse-fit on that CC (`cv2.fitEllipse` on its contour — fast least-squares, no Hough); writes `sweep_results_postproc.csv` + `overview_postproc.png` (three overlaid bars per config, mean over folds) |
+| `overview.py` | `python -m monai_preproc.overview --sweep_dir results/monai_sweep_full5` — merges the sweep CSV with the postproc CSV, measures the real CC+ellipse runtime per input size, and plots perf vs **total** runtime (`overview_cc.csv` + `overview_cc.png`, Pareto front on the CC series) |
 
 Shell entry points (additive): `scripts/monai_sweep.sh` (sweep),
 `scripts/monai_vis_seg.sh` (val-prediction plots), `scripts/monai_eval_cc.sh`
-(normal vs largest-CC eval of a finished sweep).
+(normal vs largest-CC/ellipse eval of a finished sweep), `scripts/monai_overview.sh`
+(overview plot with postproc runtime included).
 
 ## Quick start
 

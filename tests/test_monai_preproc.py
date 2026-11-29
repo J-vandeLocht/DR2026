@@ -239,6 +239,24 @@ def test_eval_cc_writes_csv_and_overlaid_bar_plot(tmp_path):
     assert (tmp_path / "sweep" / "overview_postproc.png").exists()
 
 
+def test_overview_merges_postproc_and_adds_postproc_runtime(tmp_path):
+    from monai_preproc.overview import main as ov_main
+    sweep_dir = tmp_path / "sw"
+    sweep_dir.mkdir()
+    pd.DataFrame([
+        {"config": "unet_b0_256", "stage": "seg", "perf": 0.7, "params": 7e6, "flops": None, "latency_ms": 6.0, "img_size": 64, "arch": "flexunet"},
+        {"config": "unetpp_b0_256", "stage": "seg", "perf": 0.6, "params": 6e6, "flops": None, "latency_ms": 7.0, "img_size": 64, "arch": "unetpp"},
+    ]).to_csv(sweep_dir / "sweep_results.csv", index=False)
+    pd.DataFrame([
+        {"config": "unet_b0_256", "iou_normal": 0.70, "iou_cc": 0.72, "iou_ellipse": 0.73},
+        {"config": "unetpp_b0_256", "iou_normal": 0.60, "iou_cc": 0.61, "iou_ellipse": 0.62},
+    ]).to_csv(sweep_dir / "sweep_results_postproc.csv", index=False)
+    df = ov_main(["--sweep_dir", str(sweep_dir)])
+    assert {"latency_total_ms", "postproc_ms", "iou_cc", "iou_ellipse"} <= set(df.columns)
+    assert (df["latency_total_ms"] > df["latency_ms"]).all()
+    assert (sweep_dir / "overview_cc.csv").exists() and (sweep_dir / "overview_cc.png").exists()
+
+
 def test_sweep_plot_only_rerenders_outputs(tmp_path):
     from monai_preproc.sweep import main as sweep_main
     df = pd.DataFrame([
