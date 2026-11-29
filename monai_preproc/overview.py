@@ -97,6 +97,7 @@ def plot_overview(df, out_path):
     fig, ax = plt.subplots(figsize=(11, 6.8))
     for _, r in grid_df.iterrows():
         c = colors[r["config"]]
+        ax.scatter(r["latency_ms"], r["iou_normal"], s=22, c=[c], alpha=0.9, zorder=3)
         ax.scatter(r["latency_total_ms"], r["iou_cc"], s=60 + 6 * r["params"] / 1e6,
                    c=[c], edgecolor="black", linewidth=0.6, zorder=4)
         ax.scatter(r["latency_total_ms"], r["iou_ellipse"], facecolor="none", edgecolor=c,
@@ -111,6 +112,8 @@ def plot_overview(df, out_path):
                s=190, lw=1.8, zorder=6)
     # legend 1 (inside): what the markers mean
     handles = [Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="#666666",
+                      markersize=5, label="normal eval (model latency only)"),
+               Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="#666666",
                       markeredgecolor="black", markersize=9, label="largest-CC (total runtime)"),
                Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="none",
                       markeredgecolor="#666666", markersize=10, label="+ ellipse fit on CC"),
