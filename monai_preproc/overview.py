@@ -95,45 +95,49 @@ def plot_overview(df, out_path):
     colors = {c: (cmap(i % 20) if n <= 20 else cmap(i / max(1, n - 1))) for i, c in enumerate(configs)}
 
     fig, ax = plt.subplots(figsize=(11, 6.8))
-    ax.scatter(df["latency_ms"], df["iou_normal"], c="#C8C8C8", s=34, alpha=0.55, zorder=2)
-    for i, (_, r) in enumerate(grid_df.iterrows()):
+    for _, r in grid_df.iterrows():
         c = colors[r["config"]]
         ax.scatter(r["latency_total_ms"], r["iou_cc"], s=60 + 6 * r["params"] / 1e6,
                    c=[c], edgecolor="black", linewidth=0.6, zorder=4)
         ax.scatter(r["latency_total_ms"], r["iou_ellipse"], facecolor="none", edgecolor=c,
                    s=125, lw=1.8, zorder=5)
-        ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]), textcoords="offset points",
-                    xytext=(8, 5) if i % 2 == 0 else (8, -13), fontsize=8.5, color=c)
     if len(unk_df):
-        ax.scatter(unk_df["latency_total_ms"], unk_df["iou_cc"], marker="*", s=220, c="black",
-                   label="reference row (not in grid)", zorder=6)
-        for _, r in unk_df.iterrows():
-            ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]), textcoords="offset points",
-                        xytext=(8, 5), fontsize=8.5, color="black", style="italic")
+        ax.scatter(unk_df["latency_total_ms"], unk_df["iou_cc"], marker="*", s=220, c="black", zorder=6)
     cc = df[["iou_cc", "latency_total_ms"]].rename(columns={"iou_cc": "perf", "latency_total_ms": "cost"})
     idx = pareto_front(cc.to_dict("records"), "perf", "cost", maximize=True)
     front = cc.loc[idx].sort_values("cost")
     ax.plot(front["cost"], front["perf"], "--", color="black", lw=1.4, zorder=3)
     ax.scatter(front["cost"], front["perf"], facecolor="none", edgecolor="black",
                s=190, lw=1.8, zorder=6)
+    # legend 1 (inside): what the markers mean
     handles = [Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="#666666",
                       markeredgecolor="black", markersize=9, label="largest-CC (total runtime)"),
                Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="none",
                       markeredgecolor="#666666", markersize=10, label="+ ellipse fit on CC"),
-               Line2D([], [], marker="o", linestyle="", color="#C8C8C8", markersize=7,
-                      label="normal eval (model latency only)"),
                Line2D([], [], color="black", linestyle="--", label="Pareto front (CC, total runtime)")]
+    if len(unk_df):
+        handles.append(Line2D([], [], marker="*", linestyle="", color="black", markersize=13,
+                              label="reference (not in grid)"))
+    leg1 = ax.legend(handles=handles, frameon=False, fontsize=9, loc="lower right")
+    ax.add_artist(leg1)  # keep legend 1 when adding legend 2
+    # legend 2 (outside right): which color is which config
+    cfg_handles = [Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor=colors[c],
+                          markeredgecolor="black", markersize=8, label=c) for c in configs]
+    if len(unk_df):
+        cfg_handles += [Line2D([], [], marker="*", linestyle="", color="black", markersize=12,
+                               label=c) for c in unk_df["config"]]
+    ax.legend(handles=cfg_handles, frameon=False, fontsize=8, loc="upper left",
+              bbox_to_anchor=(1.01, 1.0), title="config", title_fontsize=9,
+              ncol=1 if len(cfg_handles) <= 15 else 2)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(axis="y", alpha=0.3, lw=0.7)
     ax.set_axisbelow(True)
     ax.set_xlabel("runtime per frame (ms) = model latency + measured CC/ellipse postproc")
     ax.set_ylabel("micro IoU (mean over 5 val folds)")
-    ax.set_title("MONAI seg sweep (full 5-fold): quality with post-processing vs total runtime "
-                 "(color = config)", fontsize=12)
-    ax.legend(handles=handles, frameon=False, fontsize=9, loc="lower right")
-    fig.tight_layout()
-    fig.savefig(out_path, dpi=180)
+    ax.set_title("MONAI seg sweep (full 5-fold): quality with post-processing vs total runtime",
+                 fontsize=12)
+    fig.savefig(out_path, dpi=180, bbox_inches="tight")
     plt.close(fig)
     return out_path
 
