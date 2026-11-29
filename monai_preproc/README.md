@@ -55,9 +55,11 @@ blacked out; also logged to TensorBoard as `val/best_masked`).
 | `evaluate.py` | `python -m monai_preproc.evaluate --config NAME --models_dir ... --out_dir ...` — same outputs as `cropping/eval/` + cost columns |
 | `sweep.py` | `python -m monai_preproc.sweep --out_dir results/monai_sweep` — trains+evaluates every grid config, writes `sweep_results.csv`, `pareto.csv`, `overview.png` |
 | `vis_seg.py` | `python -m monai_preproc.vis_seg --config NAME --folds 0 1` — per-fold val prediction figures (input | GT | pred | TP/FP/FN + fitted ellipses) |
+| `eval_cc.py` | `python -m monai_preproc.eval_cc --sweep_csv results/monai_sweep_full5/sweep_results.csv` — re-evaluates every swept config twice: normal (thr 0.5) vs largest-connected-component post-processing (as during extraction, imported from `informative_frames.crop_frames`); writes `sweep_results_cc.csv` + `overview_cc.png` (overlaid bars per config, mean over folds) |
 
-Shell entry points (additive): `scripts/monai_sweep.sh` (sweep) and
-`scripts/monai_vis_seg.sh` (val-prediction plots).
+Shell entry points (additive): `scripts/monai_sweep.sh` (sweep),
+`scripts/monai_vis_seg.sh` (val-prediction plots), `scripts/monai_eval_cc.sh`
+(normal vs largest-CC eval of a finished sweep).
 
 ## Quick start
 

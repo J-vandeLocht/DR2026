@@ -218,6 +218,27 @@ def test_sweep_writes_csv_pareto_and_overview_plot(tmp_path):
 
 
 
+def test_eval_cc_writes_csv_and_overlaid_bar_plot(tmp_path):
+    from monai_preproc.eval_cc import main as cc_main
+    cfg = tiny_cfg()
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    models_dir = tmp_path / "sweep" / "models" / "tiny" / "seg"
+    models_dir.mkdir(parents=True)
+    save_checkpoint(build_seg_model(cfg), cfg, models_dir / "seg_fold_0.pth")
+    sweep_csv = tmp_path / "sweep" / "sweep_results.csv"
+    pd.DataFrame([{"config": "tiny", "stage": "seg", "perf": 0.5, "params": 100,
+                   "flops": None, "latency_ms": 1.0, "img_size": 64, "arch": "unet"}]
+                 ).to_csv(sweep_csv, index=False)
+    df = cc_main(["--sweep_csv", str(sweep_csv), "--folds", "0",
+                  "--ann_csv", str(ann_csv), "--splits_csv", str(splits_csv), "--img_dir", str(img_dir),
+                  "--num_workers", "0"])
+    assert len(df) == 1
+    assert {"iou_normal", "iou_cc", "delta_cc"} <= set(df.columns)
+    assert 0 <= df["iou_normal"].iloc[0] <= 1 and 0 <= df["iou_cc"].iloc[0] <= 1
+    assert (tmp_path / "sweep" / "sweep_results_cc.csv").exists()
+    assert (tmp_path / "sweep" / "overview_cc.png").exists()
+
+
 def test_sweep_plot_only_rerenders_outputs(tmp_path):
     from monai_preproc.sweep import main as sweep_main
     df = pd.DataFrame([
