@@ -61,7 +61,7 @@ def evaluate_fold_both(cfg, ckpt, ann_csv, splits_csv, img_dir, fold, device,
             t, f, n, _ = binary_counts(pred, masks.long())
             counts["tp_n"] += int(t.sum()); counts["fp_n"] += int(f.sum()); counts["fn_n"] += int(n.sum())
             pred_cc = torch.stack([torch.from_numpy(largest_cc_mask(pred[i, 0].cpu().numpy()))
-                                   for i in range(imgs.size(0))]).view(-1, 1, *pred.shape[2:]).long()
+                                   for i in range(imgs.size(0))]).view(-1, 1, *pred.shape[2:]).long().to(device)
             t, f, n, _ = binary_counts(pred_cc, masks.long())
             counts["tp_c"] += int(t.sum()); counts["fp_c"] += int(f.sum()); counts["fn_c"] += int(n.sum())
     eps = 1e-7
