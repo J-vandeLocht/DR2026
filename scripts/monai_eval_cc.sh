@@ -9,7 +9,9 @@
 # Normal vs largest-connected-component seg evaluation of a finished sweep:
 # reads $SWEEP_CSV, evaluates every config's fold checkpoints twice (normal
 # thr-0.5 vs largest-CC post-processing as in extraction) on the val folds,
-# and writes <sweep dir>/sweep_results_cc.csv + overview_cc.png (overlaid bars).
+# three ways (normal thr-0.5, largest CC as in extraction, ellipse fit on the
+# largest CC via cv2.fitEllipse) and writes <sweep dir>/sweep_results_postproc.csv
+# + overview_postproc.png (three overlaid bars per config).
 #
 # Usage: sbatch scripts/monai_eval_cc.sh
 #        SWEEP_CSV=results/monai_sweep/sweep_results.csv sbatch scripts/monai_eval_cc.sh

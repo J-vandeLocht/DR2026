@@ -233,10 +233,10 @@ def test_eval_cc_writes_csv_and_overlaid_bar_plot(tmp_path):
                   "--ann_csv", str(ann_csv), "--splits_csv", str(splits_csv), "--img_dir", str(img_dir),
                   "--num_workers", "0"])
     assert len(df) == 1
-    assert {"iou_normal", "iou_cc", "delta_cc"} <= set(df.columns)
+    assert {"iou_normal", "iou_cc", "iou_ellipse", "delta_cc", "delta_ellipse"} <= set(df.columns)
     assert 0 <= df["iou_normal"].iloc[0] <= 1 and 0 <= df["iou_cc"].iloc[0] <= 1
-    assert (tmp_path / "sweep" / "sweep_results_cc.csv").exists()
-    assert (tmp_path / "sweep" / "overview_cc.png").exists()
+    assert (tmp_path / "sweep" / "sweep_results_postproc.csv").exists()
+    assert (tmp_path / "sweep" / "overview_postproc.png").exists()
 
 
 def test_sweep_plot_only_rerenders_outputs(tmp_path):
