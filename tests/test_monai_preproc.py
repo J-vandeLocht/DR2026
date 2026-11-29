@@ -246,6 +246,7 @@ def test_overview_merges_postproc_and_adds_postproc_runtime(tmp_path):
     pd.DataFrame([
         {"config": "unet_b0_256", "stage": "seg", "perf": 0.7, "params": 7e6, "flops": None, "latency_ms": 6.0, "img_size": 64, "arch": "flexunet"},
         {"config": "unetpp_b0_256", "stage": "seg", "perf": 0.6, "params": 6e6, "flops": None, "latency_ms": 7.0, "img_size": 64, "arch": "unetpp"},
+        {"config": "setubi_768x8", "stage": "seg", "perf": 0.95, "params": 2e7, "flops": None, "latency_ms": 20.0, "img_size": 768, "arch": "unetpp"},
     ]).to_csv(sweep_dir / "sweep_results.csv", index=False)
     pd.DataFrame([
         {"config": "unet_b0_256", "iou_normal": 0.70, "iou_cc": 0.72, "iou_ellipse": 0.73},
@@ -254,6 +255,9 @@ def test_overview_merges_postproc_and_adds_postproc_runtime(tmp_path):
     df = ov_main(["--sweep_dir", str(sweep_dir)])
     assert {"latency_total_ms", "postproc_ms", "iou_cc", "iou_ellipse"} <= set(df.columns)
     assert (df["latency_total_ms"] > df["latency_ms"]).all()
+    assert "setubi_768x8" not in set(df["config"])  # foreign rows filtered by default
+    df_all = ov_main(["--sweep_dir", str(sweep_dir), "--include_unknown"])
+    assert "setubi_768x8" in set(df_all["config"])
     assert (sweep_dir / "overview_cc.csv").exists() and (sweep_dir / "overview_cc.png").exists()
 
 

@@ -26,6 +26,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+from .configs import GRIDS, load_grid
 from .eval_cc import fit_ellipse_on_cc, largest_cc_mask
 from .sweep import pareto_front
 
@@ -51,9 +52,13 @@ def measure_postproc_ms(img_size, iters=30, seed=0):
     return (time.perf_counter() - t0) / iters * 1000.0
 
 
-def build_overview(sweep_csv, postproc_csv=None):
+def build_overview(sweep_csv, postproc_csv=None, preset="arch", include_unknown=False):
     sweep_df = pd.read_csv(sweep_csv)
     df = sweep_df[sweep_df["stage"] == "seg"].copy()
+    grid = load_grid(None, preset=preset)
+    df["in_grid"] = df["config"].isin(grid)
+    if not include_unknown:
+        df = df[df["in_grid"]].copy()  # drop rows not in the selected grid (e.g. reference configs)
     if postproc_csv is not None and Path(postproc_csv).exists():
         pp = pd.read_csv(postproc_csv)
         df = df.merge(pp[["config", "iou_normal", "iou_cc", "iou_ellipse"]], on="config", how="left")
@@ -82,21 +87,29 @@ def plot_overview(df, out_path):
     from matplotlib.lines import Line2D
 
     df = df.sort_values("latency_total_ms").reset_index(drop=True)
-    configs = list(df["config"])
+    grid_df = df[df["in_grid"]]
+    unk_df = df[~df["in_grid"]]
+    configs = list(grid_df["config"])
     n = len(configs)
     cmap = plt.get_cmap("tab20") if n <= 20 else plt.get_cmap("hsv")
     colors = {c: (cmap(i % 20) if n <= 20 else cmap(i / max(1, n - 1))) for i, c in enumerate(configs)}
 
     fig, ax = plt.subplots(figsize=(11, 6.8))
     ax.scatter(df["latency_ms"], df["iou_normal"], c="#C8C8C8", s=34, alpha=0.55, zorder=2)
-    for _, r in df.iterrows():
+    for i, (_, r) in enumerate(grid_df.iterrows()):
         c = colors[r["config"]]
         ax.scatter(r["latency_total_ms"], r["iou_cc"], s=60 + 6 * r["params"] / 1e6,
                    c=[c], edgecolor="black", linewidth=0.6, zorder=4)
         ax.scatter(r["latency_total_ms"], r["iou_ellipse"], facecolor="none", edgecolor=c,
                    s=125, lw=1.8, zorder=5)
         ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]), textcoords="offset points",
-                    xytext=(8, 5), fontsize=8.5, color=c)
+                    xytext=(8, 5) if i % 2 == 0 else (8, -13), fontsize=8.5, color=c)
+    if len(unk_df):
+        ax.scatter(unk_df["latency_total_ms"], unk_df["iou_cc"], marker="*", s=220, c="black",
+                   label="reference row (not in grid)", zorder=6)
+        for _, r in unk_df.iterrows():
+            ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]), textcoords="offset points",
+                        xytext=(8, 5), fontsize=8.5, color="black", style="italic")
     cc = df[["iou_cc", "latency_total_ms"]].rename(columns={"iou_cc": "perf", "latency_total_ms": "cost"})
     idx = pareto_front(cc.to_dict("records"), "perf", "cost", maximize=True)
     front = cc.loc[idx].sort_values("cost")
@@ -133,6 +146,11 @@ def main(argv=None):
                         help="default: <sweep_dir>/sweep_results_postproc.csv (falls back to perf if missing)")
     parser.add_argument("--out_csv", type=str, default=None, help="default: <sweep_dir>/overview_cc.csv")
     parser.add_argument("--out_png", type=str, default=None, help="default: <sweep_dir>/overview_cc.png")
+    parser.add_argument("--preset", choices=sorted(GRIDS), default="arch",
+                        help="only configs of this grid are plotted by default")
+    parser.add_argument("--include_unknown", action="store_true",
+                        help="also plot sweep_results rows whose config is not in the grid "
+                             "(e.g. manually added reference models) as black stars")
     args = parser.parse_args(argv)
 
     sweep_dir = Path(args.sweep_dir)
@@ -141,7 +159,7 @@ def main(argv=None):
     out_csv = Path(args.out_csv) if args.out_csv else sweep_dir / "overview_cc.csv"
     out_png = Path(args.out_png) if args.out_png else sweep_dir / "overview_cc.png"
 
-    df = build_overview(sweep_csv, postproc_csv)
+    df = build_overview(sweep_csv, postproc_csv, preset=args.preset, include_unknown=args.include_unknown)
     df.to_csv(out_csv, index=False)
     plot_overview(df, out_png)
     print(df[["config", "latency_ms", "postproc_ms", "latency_total_ms", "iou_normal", "iou_cc", "iou_ellipse"]]
