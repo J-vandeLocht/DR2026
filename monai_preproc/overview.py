@@ -75,33 +75,43 @@ def build_overview(sweep_csv, postproc_csv=None):
 
 
 def plot_overview(df, out_path):
-    fig, ax = plt.subplots(figsize=(11, 7))
+    """Clean overview: normal eval as faint background, largest-CC as the main
+    arch-colored points, ellipse-fit as green rings on the same points, dashed
+    Pareto front on the CC series, and text labels only on Pareto configs."""
+    df = df.sort_values("latency_total_ms").reset_index(drop=True)
     is_pp = df["config"].str.startswith("unetpp_")
-    ax.scatter(df.loc[~is_pp, "latency_ms"], df.loc[~is_pp, "iou_normal"],
-               c="grey", alpha=0.45, s=45, label="normal eval (model latency only)")
-    ax.scatter(df.loc[is_pp, "latency_ms"], df.loc[is_pp, "iou_normal"],
-               c="grey", alpha=0.45, s=45, marker="s")
-    for arch_color, mask, label in (("#4C72B0", ~is_pp, "UNet largest-CC"),
-                                    ("#DD8452", is_pp, "UNet++ largest-CC")):
+    fig, ax = plt.subplots(figsize=(10.5, 6.5))
+    ax.scatter(df["latency_ms"], df["iou_normal"], c="#C8C8C8", s=36, alpha=0.55,
+               label="normal eval (model latency only)", zorder=2)
+    for color, mask, label in (("#4C72B0", ~is_pp, "UNet + largest-CC"),
+                               ("#DD8452", is_pp, "UNet++ + largest-CC")):
         sub = df[mask]
-        ax.scatter(sub["latency_total_ms"], sub["iou_cc"], c=arch_color, s=70 + 8 * sub["params"] / 1e6,
-                   alpha=0.85, edgecolor="black", label=label + " (latency incl. postproc)")
-    ax.scatter(df["latency_total_ms"], df["iou_ellipse"], facecolor="none", edgecolor="#55A868",
-               s=90, lw=1.8, label="ellipse fit on CC (latency incl. postproc)")
-    for _, r in df.iterrows():
-        ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]),
-                    textcoords="offset points", xytext=(7, 5), fontsize=8)
-    cc = df[["iou_cc", "latency_total_ms"]].rename(columns={"iou_cc": "perf", "latency_total_ms": "cost"})
+        ax.scatter(sub["latency_total_ms"], sub["iou_cc"], s=60 + 6 * sub["params"] / 1e6,
+                   c=color, alpha=0.9, edgecolor="black", linewidth=0.6,
+                   label=label + " (total runtime)", zorder=4)
+    ax.scatter(df["latency_total_ms"], df["iou_ellipse"], facecolor="none", edgecolor="#2E8B57",
+               s=110, lw=1.7, label="+ ellipse fit on CC", zorder=5)
+    cc = df[["config", "iou_cc", "latency_total_ms"]].rename(
+        columns={"iou_cc": "perf", "latency_total_ms": "cost"})
     idx = pareto_front(cc.to_dict("records"), "perf", "cost", maximize=True)
     front = cc.loc[idx].sort_values("cost")
-    ax.plot(front["cost"], front["perf"], "o-", color="black", lw=1.6, ms=7, label="Pareto front (CC, total latency)")
-    ax.set_xlabel("runtime per frame (ms) = model latency_ms + measured CC+ellipse postproc_ms")
-    ax.set_ylabel("micro IoU (mean over val folds)")
-    ax.set_title("MONAI sweep overview (full 5-fold) with CC post-processing and its runtime cost")
-    ax.grid(alpha=0.3)
-    ax.legend(fontsize=8)
+    ax.plot(front["cost"], front["perf"], "--", color="black", lw=1.4, zorder=3)
+    ax.scatter(front["cost"], front["perf"], facecolor="none", edgecolor="black",
+               s=170, lw=1.7, zorder=6, label="Pareto front (CC, total runtime)")
+    for _, r in front.iterrows():
+        ax.annotate(r["config"], (r["cost"], r["perf"]), textcoords="offset points",
+                    xytext=(8, 6), fontsize=9)
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    ax.grid(axis="y", alpha=0.3, lw=0.7)
+    ax.set_axisbelow(True)
+    ax.set_xlabel("runtime per frame (ms) = model latency + measured CC/ellipse postproc")
+    ax.set_ylabel("micro IoU (mean over 5 val folds)")
+    ax.set_title("MONAI seg sweep (full 5-fold): quality with CC post-processing vs total runtime",
+                 fontsize=12)
+    ax.legend(frameon=False, fontsize=9, loc="lower right")
     fig.tight_layout()
-    fig.savefig(out_path, dpi=170)
+    fig.savefig(out_path, dpi=180)
     plt.close(fig)
     return out_path
 
