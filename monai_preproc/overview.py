@@ -75,41 +75,50 @@ def build_overview(sweep_csv, postproc_csv=None):
 
 
 def plot_overview(df, out_path):
-    """Clean overview: normal eval as faint background, largest-CC as the main
-    arch-colored points, ellipse-fit as green rings on the same points, dashed
-    Pareto front on the CC series, and text labels only on Pareto configs."""
+    """Overview: one distinct color per config; marker shape carries the variant
+    (filled circle = largest-CC at total runtime, ring = ellipse fit on CC at the
+    same runtime, faint grey dot = normal eval at model-only latency). Dashed
+    black Pareto front on the CC series; every config labeled in its own color."""
+    from matplotlib.lines import Line2D
+
     df = df.sort_values("latency_total_ms").reset_index(drop=True)
-    is_pp = df["config"].str.startswith("unetpp_")
-    fig, ax = plt.subplots(figsize=(10.5, 6.5))
-    ax.scatter(df["latency_ms"], df["iou_normal"], c="#C8C8C8", s=36, alpha=0.55,
-               label="normal eval (model latency only)", zorder=2)
-    for color, mask, label in (("#4C72B0", ~is_pp, "UNet + largest-CC"),
-                               ("#DD8452", is_pp, "UNet++ + largest-CC")):
-        sub = df[mask]
-        ax.scatter(sub["latency_total_ms"], sub["iou_cc"], s=60 + 6 * sub["params"] / 1e6,
-                   c=color, alpha=0.9, edgecolor="black", linewidth=0.6,
-                   label=label + " (total runtime)", zorder=4)
-    ax.scatter(df["latency_total_ms"], df["iou_ellipse"], facecolor="none", edgecolor="#2E8B57",
-               s=110, lw=1.7, label="+ ellipse fit on CC", zorder=5)
-    cc = df[["config", "iou_cc", "latency_total_ms"]].rename(
-        columns={"iou_cc": "perf", "latency_total_ms": "cost"})
+    configs = list(df["config"])
+    n = len(configs)
+    cmap = plt.get_cmap("tab20") if n <= 20 else plt.get_cmap("hsv")
+    colors = {c: (cmap(i % 20) if n <= 20 else cmap(i / max(1, n - 1))) for i, c in enumerate(configs)}
+
+    fig, ax = plt.subplots(figsize=(11, 6.8))
+    ax.scatter(df["latency_ms"], df["iou_normal"], c="#C8C8C8", s=34, alpha=0.55, zorder=2)
+    for _, r in df.iterrows():
+        c = colors[r["config"]]
+        ax.scatter(r["latency_total_ms"], r["iou_cc"], s=60 + 6 * r["params"] / 1e6,
+                   c=[c], edgecolor="black", linewidth=0.6, zorder=4)
+        ax.scatter(r["latency_total_ms"], r["iou_ellipse"], facecolor="none", edgecolor=c,
+                   s=125, lw=1.8, zorder=5)
+        ax.annotate(r["config"], (r["latency_total_ms"], r["iou_cc"]), textcoords="offset points",
+                    xytext=(8, 5), fontsize=8.5, color=c)
+    cc = df[["iou_cc", "latency_total_ms"]].rename(columns={"iou_cc": "perf", "latency_total_ms": "cost"})
     idx = pareto_front(cc.to_dict("records"), "perf", "cost", maximize=True)
     front = cc.loc[idx].sort_values("cost")
     ax.plot(front["cost"], front["perf"], "--", color="black", lw=1.4, zorder=3)
     ax.scatter(front["cost"], front["perf"], facecolor="none", edgecolor="black",
-               s=170, lw=1.7, zorder=6, label="Pareto front (CC, total runtime)")
-    for _, r in front.iterrows():
-        ax.annotate(r["config"], (r["cost"], r["perf"]), textcoords="offset points",
-                    xytext=(8, 6), fontsize=9)
+               s=190, lw=1.8, zorder=6)
+    handles = [Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="#666666",
+                      markeredgecolor="black", markersize=9, label="largest-CC (total runtime)"),
+               Line2D([], [], marker="o", linestyle="", color="w", markerfacecolor="none",
+                      markeredgecolor="#666666", markersize=10, label="+ ellipse fit on CC"),
+               Line2D([], [], marker="o", linestyle="", color="#C8C8C8", markersize=7,
+                      label="normal eval (model latency only)"),
+               Line2D([], [], color="black", linestyle="--", label="Pareto front (CC, total runtime)")]
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
     ax.grid(axis="y", alpha=0.3, lw=0.7)
     ax.set_axisbelow(True)
     ax.set_xlabel("runtime per frame (ms) = model latency + measured CC/ellipse postproc")
     ax.set_ylabel("micro IoU (mean over 5 val folds)")
-    ax.set_title("MONAI seg sweep (full 5-fold): quality with CC post-processing vs total runtime",
-                 fontsize=12)
-    ax.legend(frameon=False, fontsize=9, loc="lower right")
+    ax.set_title("MONAI seg sweep (full 5-fold): quality with post-processing vs total runtime "
+                 "(color = config)", fontsize=12)
+    ax.legend(handles=handles, frameon=False, fontsize=9, loc="lower right")
     fig.tight_layout()
     fig.savefig(out_path, dpi=180)
     plt.close(fig)
