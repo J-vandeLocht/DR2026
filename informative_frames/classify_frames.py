@@ -1,26 +1,33 @@
-"""Train the informative-frame selection classifier for Paxos2025.
+"""Train the informative-frame selection model for Paxos2025 (architecture search).
 
 One run per fold: fold i trains on the rows with fold==i & split=="train" of the split
-CSV built by informative_frames/make_splits_from_cropping.py
-(split_info_5fold_paxos2025_from_q5v3.csv, built by cropping/make_splits_from_q5v3.py) and
-validates on fold==i & split=="val", so the val frames of fold i were never seen during
-training. The training images are the frames cropped by informative_frames/crop_frames.py
-(<img_base>/frames_cropped/<label>/<filename>, each cropped by the fold model of its own
-val fold).
+CSV (split_info_5fold_paxos2025_from_q5v3.csv, built by cropping/make_splits_from_q5v3.py)
+and validates on fold==i & split=="val", so the val frames of fold i were never seen
+during training. The training images are the frames cropped by
+informative_frames/crop_frames.py (<img_base>/frames_cropped/<label>/<filename>, each
+cropped by the fold model of its own val fold).
 
-The best-val-PR-AUC model is saved to <models_dir>/cls_fold_<fold>.pth (consumed by
-informative_frames/evaluate_classification.py), confusion matrices to
-<models_dir>/Selection_B4_fold<fold>_<timestamp>_cm_epoch_<e>.png, a per-epoch
-log to <models_dir>/cls_fold_<fold>_log.json, and TensorBoard logs to runs/.
+The model comes from a SelectorConfig (informative_frames/configs.py): arch
+"efficientnet" is the original EfficientNet-B4 classifier; arch "unet"/"unetpp" are
+smp.Unet / smp.UnetPlusPlus with a 1-channel output map, trained with per-pixel BCE
+against the frame label broadcast over the whole map (dense_target) -- the frame score
+is the mean sigmoid of the map, so unet and unet++ can be searched like any classifier.
+The best-val-PR-AUC model is saved to <models_dir>/cls_fold_<fold>.pth with a
+cls_fold_<fold>.json config sidecar (consumed by evaluate_classification.py and
+extract_inf_frames.py, which rebuild the exact arch from the sidecar), confusion
+matrices to <models_dir>/Selection_<config>_fold<fold>_<timestamp>_cm_epoch_<e>.png, a
+per-epoch log to <models_dir>/cls_fold_<fold>_log.json, TensorBoard logs to runs/.
 
 Run one fold from the repo root:
-    python -u -m informative_frames.classify_frames --fold 0
-All 5 folds: sbatch scripts/train_classify.sh
+    python -u -m informative_frames.classify_frames --fold 0                      # EfficientNet-B4 baseline
+    python -u -m informative_frames.classify_frames --fold 0 --config unetpp_b4_512
+All 5 folds: sbatch scripts/train_classify.sh; full arch grid: sbatch scripts/classify_sweep.sh
 """
 
 import argparse
 import json
 import os
+import random
 from datetime import datetime
 from pathlib import Path
 
@@ -33,7 +40,7 @@ import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torch.utils.tensorboard import SummaryWriter
-from torchvision import models, transforms
+from torchvision import transforms
 from tqdm import tqdm
 from PIL import Image
 from sklearn.metrics import (accuracy_score, f1_score, roc_auc_score,
@@ -41,6 +48,8 @@ from sklearn.metrics import (accuracy_score, f1_score, roc_auc_score,
                              precision_score, recall_score)
 
 from misc.utils import apply_clahe_cv2
+from .configs import ARCHS, SelectorConfig, is_seg_arch, load_grid
+from .models import build_selector, dense_target, save_checkpoint, scores_from_output
 
 
 class FrameDataset(Dataset):
@@ -153,30 +162,33 @@ def save_confusion_matrix(y_true, y_pred, epoch, run_name, models_dir):
     plt.close()
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--fold", type=int, required=True, help="Fold index 0..4 (its val part is held out).")
-    parser.add_argument("--img_base", type=str, default="data/informative_frames",
-                        help="Base of the cropped frame folder frames_cropped.")
-    parser.add_argument("--split_dir", type=str, default="informative_frames",
-                        help="Dir with split_info_5fold_paxos2025_from_q5v3.csv.")
-    parser.add_argument("--models_dir", type=str, default="informative_frames/models")
-    parser.add_argument("--epochs", type=int, default=10)
-    parser.add_argument("--lr", type=float, default=1e-4)
-    parser.add_argument("--batch_size", type=int, default=16)
-    parser.add_argument("--num_workers", type=int, default=4)
-    parser.add_argument("--img_size", type=int, default=512)
-    args = parser.parse_args()
+def seed_everything(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
 
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+def train_fold(cfg, fold, img_base, split_dir, models_dir, epochs=None, batch_size=None, lr=None,
+               num_workers=4, device=None, seed=42, vis_dir=None, tb_dir=None, pretrained=True,
+               log=print):
+    """Train one fold of one selector config; returns a result dict (model path,
+    log path, best val PR-AUC, per-epoch history). Checkpoint: <models_dir>/cls_fold_<fold>.pth
+    + .json sidecar; per-epoch log: cls_fold_<fold>_log.json."""
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    seed_everything(seed)
+    epochs = cfg.epochs if epochs is None else epochs
+    batch_size = cfg.batch_size if batch_size is None else batch_size
+    lr = cfg.lr if lr is None else lr
+    models_dir = Path(models_dir)
+    models_dir.mkdir(parents=True, exist_ok=True)
     timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-    run_name = f"Selection_B4_fold{args.fold}_{timestamp}"
-    os.makedirs(args.models_dir, exist_ok=True)
-    writer = SummaryWriter(log_dir=os.path.join("runs", run_name))
-    print(f"--- {run_name} on {device} ---")
+    run_name = f"Selection_{cfg.name}_fold{fold}_{timestamp}"
+    writer = SummaryWriter(log_dir=str((Path(tb_dir) if tb_dir else Path("runs")) / run_name))
+    log(f"--- {run_name} on {device} (arch={cfg.arch}, encoder={cfg.encoder_name}, img_size={cfg.img_size}) ---")
 
-    train_samples = build_samples(args.fold, "train", args.img_base, args.split_dir)
-    val_samples = build_samples(args.fold, "val", args.img_base, args.split_dir)
+    train_samples = build_samples(fold, "train", img_base, split_dir)
+    val_samples = build_samples(fold, "val", img_base, split_dir)
     assert train_samples and val_samples, "empty train or val split -- check --img_base/--split_dir"
 
     train_labels = np.array([y for _, y in train_samples])
@@ -185,36 +197,37 @@ def main():
     samples_weight = torch.from_numpy(np.array([weight[t] for t in train_labels]))
     sampler = WeightedRandomSampler(samples_weight.type('torch.DoubleTensor'), len(samples_weight))
 
-    train_loader = DataLoader(FrameDataset(train_samples, get_train_transforms(args.img_size)),
-                              batch_size=args.batch_size, sampler=sampler, num_workers=args.num_workers)
-    val_loader = DataLoader(FrameDataset(val_samples, get_val_transforms(args.img_size)),
-                            batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
+    train_loader = DataLoader(FrameDataset(train_samples, get_train_transforms(cfg.img_size)),
+                              batch_size=batch_size, sampler=sampler, num_workers=num_workers)
+    val_loader = DataLoader(FrameDataset(val_samples, get_val_transforms(cfg.img_size)),
+                            batch_size=batch_size, shuffle=False, num_workers=num_workers)
 
-    if args.fold == 0:
-        save_train_batch_plots(train_loader, Path("informative_frames") / "train_vis",
-                               n_batches=10, max_images=min(args.batch_size, 8))
+    if fold == 0 and vis_dir is not None:
+        save_train_batch_plots(train_loader, vis_dir, n_batches=10, max_images=min(batch_size, 8))
 
-    model = models.efficientnet_b4(weights=models.EfficientNet_B4_Weights.DEFAULT)
-    model.classifier[1] = nn.Linear(model.classifier[1].in_features, 1)
-    model.to(device)
+    model = build_selector(cfg, pretrained=pretrained).to(device)
 
     criterion = nn.BCEWithLogitsLoss()
-    optimizer = optim.Adam(model.parameters(), lr=args.lr)
+    optimizer = optim.Adam(model.parameters(), lr=lr)
     scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=3, gamma=0.1)
 
     best_pr_auc = 0.0
     best_epoch = -1
-    log = []
-    model_save_path = os.path.join(args.models_dir, f"cls_fold_{args.fold}.pth")
-    log_path = os.path.join(args.models_dir, f"cls_fold_{args.fold}_log.json")
+    history = []
+    model_save_path = models_dir / f"cls_fold_{fold}.pth"
+    log_path = models_dir / f"cls_fold_{fold}_log.json"
 
-    for epoch in range(args.epochs):
+    for epoch in range(epochs):
         model.train()
         running_loss = 0.0
-        for imgs, lbls in tqdm(train_loader, desc=f"F{args.fold} Ep {epoch} Train"):
-            imgs, lbls = imgs.to(device), lbls.to(device).float().view(-1, 1)
+        for imgs, lbls in tqdm(train_loader, desc=f"F{fold} Ep {epoch} Train"):
+            imgs, lbls = imgs.to(device), lbls.to(device).float()
             optimizer.zero_grad()
-            loss = criterion(model(imgs), lbls)
+            out = model(imgs)
+            if is_seg_arch(cfg.arch):
+                loss = criterion(out, dense_target(lbls, *imgs.shape[2:]))
+            else:
+                loss = criterion(out, lbls.view(-1, 1))
             loss.backward()
             optimizer.step()
             running_loss += loss.item()
@@ -224,10 +237,13 @@ def main():
         y_true, y_probs, v_loss = [], [], 0.0
         with torch.no_grad():
             for imgs, lbls in val_loader:
-                imgs, lbls = imgs.to(device), lbls.to(device).float().view(-1, 1)
+                imgs, lbls = imgs.to(device), lbls.to(device).float()
                 outputs = model(imgs)
-                v_loss += criterion(outputs, lbls).item()
-                y_probs.extend(torch.sigmoid(outputs).cpu().numpy())
+                if is_seg_arch(cfg.arch):
+                    v_loss += criterion(outputs, dense_target(lbls, *imgs.shape[2:])).item()
+                else:
+                    v_loss += criterion(outputs, lbls.view(-1, 1)).item()
+                y_probs.extend(scores_from_output(outputs, cfg.arch).cpu().numpy())
                 y_true.extend(lbls.cpu().numpy())
         v_loss /= len(val_loader)
         y_true, y_probs = np.array(y_true), np.array(y_probs)
@@ -242,10 +258,10 @@ def main():
         pr_auc = auc(r_curve, p_curve)
 
         scheduler.step()
-        print(f"Fold {args.fold} Ep {epoch} | PR-AUC: {pr_auc:.4f} | F1: {f1:.4f} | Loss: {v_loss:.4f}")
-        log.append({"epoch": epoch, "train_loss": float(t_loss), "val_loss": float(v_loss),
-                    "acc": float(acc), "f1": float(f1), "precision": float(prec), "recall": float(rec),
-                    "roc_auc": float(roc_auc), "pr_auc": float(pr_auc)})
+        log(f"Fold {fold} Ep {epoch} | PR-AUC: {pr_auc:.4f} | F1: {f1:.4f} | Loss: {v_loss:.4f}")
+        history.append({"epoch": epoch, "train_loss": float(t_loss), "val_loss": float(v_loss),
+                        "acc": float(acc), "f1": float(f1), "precision": float(prec), "recall": float(rec),
+                        "roc_auc": float(roc_auc), "pr_auc": float(pr_auc)})
 
         writer.add_scalar('Loss/train', t_loss, epoch)
         writer.add_scalar('Loss/val', v_loss, epoch)
@@ -260,16 +276,63 @@ def main():
         if pr_auc > best_pr_auc:
             best_pr_auc = pr_auc
             best_epoch = epoch
-            torch.save(model.state_dict(), model_save_path)
-            save_confusion_matrix(y_true, y_pred, epoch, run_name, args.models_dir)
+            save_checkpoint(model, cfg, model_save_path)
+            save_confusion_matrix(y_true, y_pred, epoch, run_name, models_dir)
 
     writer.close()
     with open(log_path, "w") as f:
-        json.dump({"fold": args.fold, "epochs": args.epochs,
-                   "epochs_run": len(log),
-                   "best_epoch": best_epoch, "best_val_pr_auc": best_pr_auc, "history": log}, f, indent=2)
-    print(f"Finished fold={args.fold} after {len(log)}/{args.epochs} epochs. "
-          f"Best val PR-AUC: {best_pr_auc:.4f} (epoch {best_epoch + 1}) -> {model_save_path}")
+        json.dump({"fold": fold, "epochs": epochs, "epochs_run": len(history),
+                   "best_epoch": best_epoch, "best_val_pr_auc": best_pr_auc,
+                   "config": cfg.to_dict(), "history": history}, f, indent=2)
+    log(f"Finished fold={fold} after {len(history)}/{epochs} epochs. "
+        f"Best val PR-AUC: {best_pr_auc:.4f} (epoch {best_epoch + 1}) -> {model_save_path}")
+    return {"fold": fold, "config": cfg.name, "epochs_run": len(history), "best_epoch": best_epoch,
+            "best_val_pr_auc": best_pr_auc, "model": str(model_save_path), "log": str(log_path),
+            "history": history}
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--fold", type=int, required=True, help="Fold index 0..4 (its val part is held out).")
+    parser.add_argument("--config", type=str, default=None,
+                        help="Config name from the grid (--preset, default 'arch', e.g. unetpp_b4_512).")
+    parser.add_argument("--preset", type=str, default="arch", help="Named grid for --config/--grid.")
+    parser.add_argument("--grid", type=str, default=None, help="Optional JSON overriding/extending the grid.")
+    parser.add_argument("--arch", type=str, default=None, choices=sorted(ARCHS),
+                        help="Model architecture (default: efficientnet = the original B4 classifier).")
+    parser.add_argument("--encoder_name", type=str, default=None,
+                        help="smp encoder for unet/unetpp (default: efficientnet-b4).")
+    parser.add_argument("--name", type=str, default=None, help="Run/config name (default: derived).")
+    parser.add_argument("--img_base", type=str, default="data/informative_frames",
+                        help="Base of the cropped frame folder frames_cropped.")
+    parser.add_argument("--split_dir", type=str, default="informative_frames",
+                        help="Dir with split_info_5fold_paxos2025_from_q5v3.csv.")
+    parser.add_argument("--models_dir", type=str, default="informative_frames/models")
+    parser.add_argument("--epochs", type=int, default=None)
+    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--batch_size", type=int, default=None)
+    parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--img_size", type=int, default=None)
+    parser.add_argument("--seed", type=int, default=42)
+    args = parser.parse_args(argv)
+
+    if args.config or args.grid:
+        grid = load_grid(args.grid, preset=args.preset)
+        cfg = grid[args.config] if args.config else next(iter(grid.values()))
+        cfg = SelectorConfig(**cfg.to_dict())
+    else:
+        cfg = SelectorConfig(name=args.name or "custom",
+                             arch=args.arch or "efficientnet",
+                             encoder_name=args.encoder_name or "efficientnet-b4")
+    if args.name:
+        cfg.name = args.name
+    if args.img_size:
+        cfg.img_size = args.img_size
+
+    return train_fold(cfg, args.fold, args.img_base, args.split_dir, args.models_dir,
+                      epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+                      num_workers=args.num_workers, seed=args.seed,
+                      vis_dir=Path("informative_frames") / "train_vis")
 
 
 if __name__ == "__main__":

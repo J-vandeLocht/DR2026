@@ -1,13 +1,15 @@
-"""Train the fundus-cropping segmentation model (Unet++ / EfficientNet-B4) for Paxos2025.
+"""Train the fundus-cropping segmentation model (Unet++ or Unet, EfficientNet encoder) for Paxos2025.
 
 One run per fold: fold i trains on the rows fold==i & split=="train" of the split CSV
 (cropping/split_cropping_5fold_paxos2025_from_q5v3.csv) and validates on fold==i &
 split=="val", so the val frames of fold i were never seen during training.
-Saves the best-val-IoU model to <out_dir>/seg_fold_<fold>.pth and a per-epoch log to
-<out_dir>/seg_fold_<fold>_log.json.
+Saves the best-val-IoU model to <out_dir>/seg_fold_<fold>.pth with a seg_fold_<fold>.json
+sidecar (arch + encoder, so loaders rebuild unet or unet++ exactly), plus a per-epoch
+log to <out_dir>/seg_fold_<fold>_log.json.
 
 Run from the repo root:
-    python -u -m cropping.train_segmentation --fold 0 --epochs 40
+    python -u -m cropping.train_segmentation --fold 0 --epochs 40            # default: --arch unetpp
+    python -u -m cropping.train_segmentation --fold 0 --arch unet --encoder_name efficientnet-b0
 All 5 folds: sbatch scripts/train_cropping.sh
 """
 
@@ -26,6 +28,7 @@ import torch
 import segmentation_models_pytorch as smp
 from torch.utils.data import DataLoader
 
+from cropping.models import SEG_ARCHS, build_seg_model, save_checkpoint
 from cropping.segmentation_pipeline import FundusDataset, get_transforms
 
 
@@ -95,6 +98,8 @@ def main():
     parser.add_argument("--ann_csv", type=str, default="cropping/annotations_cropping_2025.csv")
     parser.add_argument("--splits_csv", type=str, default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
     parser.add_argument("--out_dir", type=str, default="cropping/models")
+    parser.add_argument("--arch", type=str, default="unetpp", choices=sorted(SEG_ARCHS),
+                        help="Segmentation architecture: 'unetpp' (smp.UnetPlusPlus, default) or 'unet' (smp.Unet).")
     parser.add_argument("--encoder_name", type=str, default="efficientnet-b4")
     parser.add_argument("--encoder_weights", type=str, default="imagenet",
                         help="'imagenet' or 'none' for random init.")
@@ -125,12 +130,8 @@ def main():
                                n_batches=10, max_images=min(args.batch_size, 8))
 
     encoder_weights = None if args.encoder_weights.lower() == "none" else args.encoder_weights
-    model = smp.UnetPlusPlus(
-        encoder_name=args.encoder_name,
-        encoder_weights=encoder_weights,
-        in_channels=3,
-        classes=1,
-    ).to(device)
+    model = build_seg_model(arch=args.arch, encoder_name=args.encoder_name,
+                            pretrained=encoder_weights is not None).to(device)
 
     optimizer = torch.optim.Adam(model.parameters(), lr=args.lr)
     loss_fn = smp.losses.DiceLoss(smp.losses.BINARY_MODE, from_logits=True)
@@ -179,7 +180,7 @@ def main():
         if iou > best_iou:
             best_iou = iou
             best_epoch = epoch
-            torch.save(model.state_dict(), model_save_path)
+            save_checkpoint(model, model_save_path, arch=args.arch, encoder_name=args.encoder_name)
             print(f"   -> New Best IoU! Saved {model_save_path}")
 
     with open(log_path, "w") as f:

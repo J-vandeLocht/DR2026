@@ -2,10 +2,10 @@ import cv2
 import torch
 import numpy as np
 from pathlib import Path
-import segmentation_models_pytorch as smp
 import albumentations as albu
 from albumentations.pytorch import ToTensorV2
 
+from cropping.models import find_fold_checkpoint, load_seg_model
 from informative_frames.crop_frames import get_largest_component_mask, pad_to_square_info, crop_and_pad
 
 IMG_DIR = Path('data/2024_Paxos_Frames/matched_frames')
@@ -27,18 +27,14 @@ def get_transforms():
 
 
 def load_segmentation_ensemble():
-    print(f"Loading 5-Fold Unet++ (B4) ensemble on {DEVICE}...")
+    # arch per fold comes from the seg_fold_<i>.json sidecar (unet or unet++); legacy
+    # checkpoints without sidecar fall back to unetpp + efficientnet-b4
+    print(f"Loading 5-fold cropping ensemble on {DEVICE}...")
     seg_ensemble = []
     for fold in range(5):
-        sm = smp.UnetPlusPlus(encoder_name="efficientnet-b4", in_channels=3, classes=1).to(DEVICE).eval()
-        model_paths = list(SEG_MODEL_DIR.glob(f"*fold_{fold}*"))
-        if not model_paths:
-            raise FileNotFoundError(f"Could not find model for fold {fold} in {SEG_MODEL_DIR}")
-        sm.load_state_dict(torch.load(model_paths[0], map_location=DEVICE))
-        seg_ensemble.append(sm)
+        model_path = find_fold_checkpoint(SEG_MODEL_DIR, fold)
+        seg_ensemble.append(load_seg_model(model_path, DEVICE))
     return seg_ensemble
-
-
 def save_cropped_images(seg_ensemble):
     all_files = sorted([f for f in IMG_DIR.iterdir() if f.suffix.lower() in ['.png', '.jpg', '.jpeg']])
     print(f"Generating cropped frames for {len(all_files)} images...")

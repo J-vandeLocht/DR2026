@@ -1,14 +1,17 @@
-"""Evaluate the Paxos2025 informative-frame classifier experiment.
+"""Evaluate the Paxos2025 informative-frame selection experiment.
 
-Mirrors cropping/evaluate_segmentation.py. Every trained classifier
-(<models_dir>/cls_fold_<i>.pth) is evaluated on the fold-i *val* rows of
+Mirrors cropping/evaluate_segmentation.py. Every trained model
+(<models_dir>/cls_fold_<i>.pth, any arch from informative_frames/configs.py -- rebuilt
+from the cls_fold_<i>.json sidecar when present, legacy checkpoints fall back to the
+EfficientNet-B4 classifier) is evaluated on the fold-i *val* rows of
 <split_dir>/split_info_5fold_paxos2025_from_q5v3.csv, using the frames cropped by
 informative_frames/crop_frames.py (<img_base>/frames_cropped/<label>/<filename>).
 Together the 5 val folds cover every labeled frame exactly once, so the per-image
 metrics are a clean out-of-sample estimate over the whole dataset.
 
 Metrics per fold: micro accuracy / F1 / precision / recall at threshold 0.5 over all
-evaluated images, plus ROC-AUC and PR-AUC over the probabilities.
+evaluated images, plus ROC-AUC and PR-AUC over the frame probabilities (sigmoid logit
+for arch "efficientnet", mean sigmoid of the output map for unet/unetpp).
 
 Outputs in --out_dir:
   per_image_metrics.csv  one row per (fold, image): label, prob, pred
@@ -32,10 +35,11 @@ import numpy as np
 import pandas as pd
 import torch
 from torch.utils.data import DataLoader
-from torchvision import models
 from sklearn.metrics import roc_auc_score, precision_recall_curve, auc
 
 from informative_frames.classify_frames import FrameDataset, cropped_dir, split_csv, get_val_transforms
+from informative_frames.configs import ARCHS, SelectorConfig, load_grid
+from informative_frames.models import find_fold_checkpoint, frame_scores, load_selector, selector_config_for
 
 METRICS = ["roc_auc", "pr_auc", "f1"]
 METRIC_TITLES = {"roc_auc": "ROC-AUC", "pr_auc": "PR-AUC", "f1": "F1 @ 0.5"}
@@ -57,21 +61,40 @@ def build_loader(fold, img_base, split_dir, transform, batch_size, num_workers):
     return loader, filenames
 
 
-def load_model(path, device):
-    model = models.efficientnet_b4(weights=None)
-    model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, 1)
-    model.load_state_dict(torch.load(path, map_location=device))
-    return model.to(device).eval()
-
-
-def predict(model, loader, device):
-    """Sigmoid prob per image, aligned with loader order."""
+def predict(model, arch, loader, device):
+    """Frame informativeness prob per image, aligned with loader order."""
     probs = []
     with torch.no_grad():
         for imgs, _ in loader:
             imgs = imgs.to(device)
-            probs.extend(torch.sigmoid(model(imgs)).view(-1).cpu().numpy().tolist())
+            probs.extend(frame_scores(model, arch, imgs).cpu().numpy().tolist())
     return probs
+
+
+def evaluate_fold(cfg, fold, models_dir, img_base, split_dir, batch_size=32, num_workers=4,
+                  device=None, log=print):
+    """Evaluate the fold-<fold> checkpoint of one selector config on its val rows.
+
+    Returns (metrics_row, per_image_rows); metrics_row has fold + the group_metrics keys.
+    """
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    model_path = find_fold_checkpoint(models_dir, fold)
+    fold_cfg = selector_config_for(model_path, cfg=cfg)
+    model = load_selector(model_path, device, cfg=fold_cfg)
+    loader, filenames = build_loader(fold, img_base, split_dir, get_val_transforms(fold_cfg.img_size),
+                                     batch_size, num_workers)
+    probs = predict(model, fold_cfg.arch, loader, device)
+    y_true = [lbl for _, lbl in loader.dataset.samples]
+    assert len(filenames) == len(probs) == len(y_true)
+    m = group_metrics(y_true, probs)
+    m.update({"fold": fold, "arch": fold_cfg.arch, "encoder_name": fold_cfg.encoder_name,
+              "img_size": fold_cfg.img_size})
+    per_image = [{"fold": fold, "filename": fn, "label": y, "prob": p, "pred": int(p > 0.5)}
+                 for fn, y, p in zip(filenames, y_true, probs)]
+    log(f"fold={fold} (val fold, arch={fold_cfg.arch}): " + " ".join(f"{k}={m[k]:.4f}" for k in METRICS))
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
+    return m, per_image
 
 
 def group_metrics(y_true, probs, eps=1e-7):
@@ -95,43 +118,71 @@ def group_metrics(y_true, probs, eps=1e-7):
     return row
 
 
-def main():
+def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--models_dir", type=str, default="informative_frames/models")
     parser.add_argument("--img_base", type=str, default="data/informative_frames")
     parser.add_argument("--split_dir", type=str, default="informative_frames")
     parser.add_argument("--out_dir", type=str, default="informative_frames/eval")
-    parser.add_argument("--img_size", type=int, default=512)
+    parser.add_argument("--config", type=str, default=None,
+                        help="Config name from the grid (--preset, default 'arch'); per fold the "
+                             "cls_fold_<i>.json sidecar wins when present.")
+    parser.add_argument("--preset", type=str, default="arch")
+    parser.add_argument("--grid", type=str, default=None)
+    parser.add_argument("--arch", type=str, default=None, choices=sorted(ARCHS),
+                        help="Force an arch for checkpoints without sidecar (default: auto).")
+    parser.add_argument("--encoder_name", type=str, default=None,
+                        help="Force an encoder for checkpoints without sidecar (default: efficientnet-b4).")
+    parser.add_argument("--img_size", type=int, default=None,
+                        help="Override the eval input size (default: the checkpoint's config).")
     parser.add_argument("--batch_size", type=int, default=32)
     parser.add_argument("--num_workers", type=int, default=4)
     parser.add_argument("--n_splits", type=int, default=5)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    transform = get_val_transforms(args.img_size)
+
+    cli_cfg = None
+    if args.config or args.grid or args.arch or args.encoder_name:
+        if args.config or args.grid:
+            grid = load_grid(args.grid, preset=args.preset)
+            cli_cfg = grid[args.config] if args.config else next(iter(grid.values()))
+            cli_cfg = SelectorConfig(**cli_cfg.to_dict())
+        else:
+            cli_cfg = SelectorConfig(name="cli", arch=args.arch or "efficientnet",
+                                     encoder_name=args.encoder_name or "efficientnet-b4")
 
     per_image_rows, summary_rows = [], []
 
     for fold in range(args.n_splits):
         model_path = Path(args.models_dir) / f"cls_fold_{fold}.pth"
         if not model_path.exists():
-            print(f"WARNING: missing model {model_path} -- fold {fold} skipped")
-            continue
-        model = load_model(model_path, device)
+            try:
+                model_path = find_fold_checkpoint(args.models_dir, fold)
+            except FileNotFoundError:
+                print(f"WARNING: missing model for fold {fold} in {args.models_dir} -- fold skipped")
+                continue
+        fold_cfg = selector_config_for(model_path, cfg=cli_cfg, arch=args.arch,
+                                       encoder_name=args.encoder_name)
+        if args.img_size:
+            fold_cfg.img_size = args.img_size
+        model = load_selector(model_path, device, cfg=fold_cfg)
+        transform = get_val_transforms(fold_cfg.img_size)
         loader, filenames = build_loader(fold, args.img_base, args.split_dir,
                                          transform, args.batch_size, args.num_workers)
-        probs = predict(model, loader, device)
+        probs = predict(model, fold_cfg.arch, loader, device)
         y_true = [lbl for _, lbl in loader.dataset.samples]
         assert len(filenames) == len(probs) == len(y_true)
         m = group_metrics(y_true, probs)
-        m.update({"fold": fold})
+        m.update({"fold": fold, "arch": fold_cfg.arch, "encoder_name": fold_cfg.encoder_name,
+                  "img_size": fold_cfg.img_size})
         summary_rows.append(m)
         for fn, y, p in zip(filenames, y_true, probs):
             per_image_rows.append({"fold": fold, "filename": fn, "label": y,
                                    "prob": p, "pred": int(p > 0.5)})
-        print(f"fold={fold} (val fold): " + " ".join(f"{k}={m[k]:.4f}" for k in METRICS))
+        print(f"fold={fold} (val fold, arch={fold_cfg.arch}): " + " ".join(f"{k}={m[k]:.4f}" for k in METRICS))
         if device.type == "cuda":
             torch.cuda.empty_cache()
 

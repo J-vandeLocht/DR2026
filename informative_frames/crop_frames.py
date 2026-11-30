@@ -29,9 +29,10 @@ import cv2
 import numpy as np
 import pandas as pd
 import torch
-import segmentation_models_pytorch as smp
 from albumentations.pytorch import ToTensorV2
 from tqdm import tqdm
+
+from cropping.models import SEG_ARCHS, find_fold_checkpoint, load_seg_model
 
 
 def parse_args():
@@ -47,6 +48,9 @@ def parse_args():
     parser.add_argument("--img_size", type=int, default=768, help="Model input size (as trained).")
     parser.add_argument("--batch_size", type=int, default=16)
     parser.add_argument("--n_splits", type=int, default=5)
+    parser.add_argument("--arch", type=str, default=None, choices=sorted(SEG_ARCHS),
+                        help="Force the cropping model arch for checkpoints without sidecar "
+                             "(default: auto -- seg_fold_<i>.json sidecar, else unetpp).")
     parser.add_argument("--encoder_name", type=str, default="efficientnet-b4")
     return parser.parse_args()
 
@@ -59,20 +63,13 @@ def get_inference_transforms(img_size=768):
     ])
 
 
-def load_fold_models(model_dir, n_splits, encoder_name, device):
-    model_dir = Path(model_dir)
+def load_fold_models(model_dir, n_splits, device, arch=None, encoder_name="efficientnet-b4"):
+    """One cropping model per fold; the arch comes from the seg_fold_<i>.json sidecar
+    when present (unet or unet++), else from --arch/--encoder_name (default unetpp)."""
     models = []
     for fold in range(n_splits):
-        model_paths = sorted(model_dir.glob(f"seg_fold_{fold}*.pth"))
-        if not model_paths:
-            model_paths = sorted(model_dir.glob(f"*fold_{fold}*"))
-        if not model_paths:
-            raise FileNotFoundError(f"Could not find model for fold {fold} in {model_dir} "
-                                    f"(tried seg_fold_{fold}*.pth and *fold_{fold}*)")
-        model = smp.UnetPlusPlus(encoder_name=encoder_name, encoder_weights=None, in_channels=3, classes=1)
-        model.load_state_dict(torch.load(model_paths[0], map_location=device))
-        model.to(device).eval()
-        models.append(model)
+        model_path = find_fold_checkpoint(model_dir, fold)
+        models.append(load_seg_model(model_path, device, arch=arch, encoder_name=encoder_name))
     return models
 
 
@@ -139,8 +136,10 @@ def main():
     files = [p for p in on_disk if p.name in frame_label]
     print(f"cropping {len(files)} frames from {input_dir} into {output_dir}")
 
-    models = load_fold_models(args.model_dir, args.n_splits, args.encoder_name, device)
-    print(f"Loaded {len(models)} fold models from {args.model_dir} on {device}")
+    models = load_fold_models(args.model_dir, args.n_splits, device, arch=args.arch,
+                              encoder_name=args.encoder_name)
+    print(f"Loaded {len(models)} fold models from {args.model_dir} on {device} "
+          f"(arch from sidecar when present)")
     print("each frame is cropped by the fold model of its val fold (never trained on it)")
 
     transforms = get_inference_transforms(args.img_size)

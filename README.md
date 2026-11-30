@@ -30,6 +30,10 @@ Rebuilding from raw videos (needs the `cropping/models` + `informative_frames/mo
 `scripts/extract_inf_frames_Paxos2025.sh` (clips) → `python data/find_frames.py` + `python -m cropping.segment_frames` (stills)
 → `python data/match_clips.py` → `python data/match_grades.py` (label JSONs) → `data/split_data.py` (below).
 Re-extraction is not byte-identical, so rebuilt splits are equivalent, not identical.
+Checkpoints (`seg_fold_<i>.pth`, `cls_fold_<i>.pth`) carry a `.json` sidecar with their arch/encoder, so `unet` and `unet++`
+models load interchangeably in `crop_frames.py` / `extract_inf_frames.py` / the eval scripts; legacy checkpoints without a
+sidecar fall back to `--seg_arch unetpp` / `--cls_arch efficientnet` (or the `SEG_ARCH=`/`CLS_ARCH=` env vars in
+`scripts/extract_inf_frames.sh`).
 
 ## Current datasets
 
@@ -71,7 +75,8 @@ Settings are passed as environment variables (documented at the top of each scri
 | `train_xdomain.sh` | cross-domain runs (`SEEDS=`), local queue |
 | `vis_video_results.sh` | per-video predictions + metrics/ROC reports (`PGCW=1`, `XDOM=1` modes) |
 | `vis_attention.sh`, `vis_classifier_attention.sh` | attention / occlusion plots |
-| `extract_inf_frames_Paxos20{25,20}.sh`, `segment*.sh`, `classify_frames.sh`, `cropped_frames.sh` | preprocessing stages |
+| `extract_inf_frames_Paxos20{25,20}.sh`, `segment*.sh`, `train_classify.sh`, `crop_frames.sh` | preprocessing stages |
+| `classify_sweep.sh` | informative-frame selection architecture search: trains + evaluates the `ARCH_GRID` configs (EfficientNet-B4 baseline + `unet`/`unet++` at b0@384 and b4@512; `GRID_JSON=`/`ONLY=` to customize) over the 5 val folds, writes `results/classify_sweep/{sweep_results.csv,fold_metrics.csv,overview.png}` |
 | `train_adafocus.sh` | Uni-AdaFocus (`adafocus/`): policy-selected frames/patches → frozen DINOv3 ViT-L (`GLOBAL=`, `FT=1`) |
 | `train_cached_transformer.sh` | head-only transformer runs on cached frozen CLS features (`CONFIGS=` queue file) |
 
@@ -88,8 +93,7 @@ CLF=classifier/models/<run>/best_model.pth SPLIT=1 TAG=v3 sbatch train_dino_tran
 
 Cross-domain: `XTAG=xdom SEEDS="42 43 44" bash train_xdomain.sh`, then `XDOM=1 XTAG=xdom XDOM_SEEDS="42 43 44" CROP=1 ZOOM=1 sbatch vis_video_results.sh`.
 
-The training scripts' argparse defaults are the current recipe (crop borders, zoom 1.05–1.3 train / 1.1 eval, CLAHE + flip/rotation
-augs, random-segment bags, sparse pooling, cosine LR, sampler/class-weight power 0.5), so the job scripts only pass split, epochs and tag.
+The training scripts' argparse defaults are the current recipe (crop borders, zoom 1.05–1.3 train / 1.1 eval, CLAHE + flip/rotationaugs, random-segment bags, sparse pooling, cosine LR, sampler/class-weight power 0.5), so the job scripts only pass split, epochs and tag.
 Runs trained before 2026-11-17 used `--no_zoom` or train zoom up to 1.4 (`pgv3` = no zoom); evaluate with the matching flags (`ZOOM=1` only for zoom runs).
 
 Outputs: checkpoints in `classifier/models/`, `transformer/models/`, `convnext/models/`, `adafocus/models/` (`best_*.pth` = reported, `last_*.pth`),

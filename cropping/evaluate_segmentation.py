@@ -34,6 +34,7 @@ import torch
 import segmentation_models_pytorch as smp
 from torch.utils.data import DataLoader
 
+from cropping.models import SEG_ARCHS, load_seg_model
 from cropping.segmentation_pipeline import FundusDataset, get_transforms
 
 METRICS = ["iou", "dice", "acc"]
@@ -97,6 +98,9 @@ def main():
     parser.add_argument("--img_size", type=int, default=768)
     parser.add_argument("--batch_size", type=int, default=8)
     parser.add_argument("--num_workers", type=int, default=4)
+    parser.add_argument("--arch", type=str, default=None, choices=sorted(SEG_ARCHS),
+                        help="Force the architecture for checkpoints without sidecar "
+                             "(default: auto -- seg_fold_<i>.json sidecar, else unetpp).")
     parser.add_argument("--encoder_name", type=str, default="efficientnet-b4")
     parser.add_argument("--n_splits", type=int, default=5)
     args = parser.parse_args()
@@ -117,10 +121,7 @@ def main():
         loader = DataLoader(ds, batch_size=args.batch_size, shuffle=False, num_workers=args.num_workers)
         print(f"fold {fold} val: {len(df)} images")
 
-        model = smp.UnetPlusPlus(encoder_name=args.encoder_name, encoder_weights=None,
-                                 in_channels=3, classes=1).to(device)
-        model.load_state_dict(torch.load(model_path, map_location=device))
-
+        model = load_seg_model(model_path, device, arch=args.arch, encoder_name=args.encoder_name)
         per_image = evaluate_model(model, loader, device)
         filenames = loader.dataset.df["filename"].tolist()
         assert len(filenames) == len(per_image)

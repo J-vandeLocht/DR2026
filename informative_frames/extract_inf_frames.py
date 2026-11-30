@@ -12,9 +12,12 @@ its loader matches clips by name and would pick old or new clips at random.
 
 Pre-processing (same as cropping/segment_frames.py and informative_frames/crop_frames.py):
 each 1080x1920 frame is padded to a square (pad_to_square_info), the segmentation model
-predicts at 768x768, the probability mask is mapped back through the padding offsets,
-the largest connected component is kept, and a square crop is taken around its bounding
-box (crop_and_pad); the classifier runs on the crop at 512x512.
+predicts at --seg_img_size (default 768), the probability mask is mapped back through the
+padding offsets, the largest connected component is kept, and a square crop is taken
+around its bounding box (crop_and_pad); the classifier runs on the crop at --cls_img_size
+(default: the checkpoint config's img_size, 512 for legacy checkpoints). The seg arch
+(unet/unet++) and cls arch (efficientnet/unet/unetpp) come from the seg_fold_<i>.json /
+cls_fold_<i>.json sidecars when present, else from --seg_arch/--cls_arch.
 
 Run from the repo root:
     python -u -m informative_frames.extract_inf_frames \
@@ -30,8 +33,7 @@ import argparse
 import json
 import pandas as pd
 import matplotlib.pyplot as plt
-import segmentation_models_pytorch as smp
-from torchvision import models, transforms
+from torchvision import transforms
 from PIL import Image
 from pathlib import Path
 import albumentations as albu
@@ -39,7 +41,13 @@ from albumentations.pytorch import ToTensorV2
 from tqdm import tqdm
 
 from misc.utils import apply_clahe_cv2
+from cropping.models import SEG_ARCHS
+from cropping.models import find_fold_checkpoint as find_seg_fold_checkpoint
+from cropping.models import load_seg_model
+from .configs import ARCHS
 from .crop_frames import crop_and_pad, get_largest_component_mask, pad_to_square_info
+from .models import (find_fold_checkpoint as find_cls_fold_checkpoint, frame_scores,
+                     load_selector, selector_config_for)
 
 
 def parse_args():
@@ -64,6 +72,19 @@ def parse_args():
     parser.add_argument('--infer_batch_size', type=int, default=16,
                         help="Frames batched per forward pass in PASS 1.")
     parser.add_argument('--n_splits', type=int, default=5)
+    parser.add_argument('--seg_arch', type=str, default=None, choices=sorted(SEG_ARCHS),
+                        help="Force the cropping (seg) arch for checkpoints without sidecar "
+                             "(default: auto -- seg_fold_<i>.json sidecar, else unetpp).")
+    parser.add_argument('--seg_encoder', type=str, default="efficientnet-b4",
+                        help="Force the cropping encoder for checkpoints without sidecar.")
+    parser.add_argument('--seg_img_size', type=int, default=768, help="Seg model input size (as trained).")
+    parser.add_argument('--cls_arch', type=str, default=None, choices=sorted(ARCHS),
+                        help="Force the classifier arch for checkpoints without sidecar "
+                             "(default: auto -- cls_fold_<i>.json sidecar, else efficientnet).")
+    parser.add_argument('--cls_encoder', type=str, default="efficientnet-b4",
+                        help="Force the classifier encoder for checkpoints without sidecar.")
+    parser.add_argument('--cls_img_size', type=int, default=None,
+                        help="Classifier input size (default: the checkpoint config's img_size, else 512).")
     return parser.parse_args()
 
 
@@ -139,39 +160,27 @@ def main():
     for d in [TXT_DIR, PLOT_DIR, VID_DIR]:
         d.mkdir(parents=True, exist_ok=True)
 
-    SEG_SIZE = 768
-    CLS_SIZE = 512
+    SEG_SIZE = args.seg_img_size
     CONF_THRESHOLD = 0.5
     MIN_CONF_THRESHOLD = 0.2
     THRESHOLD_STEP = 0.05
     MIN_INFORMATIVE_FRAMES = args.min_informative_frames
     INFER_BATCH_SIZE = args.infer_batch_size
 
-    print(f"Loading {args.n_splits}-fold Unet++ (B4) and Classification (B4) on {DEVICE}...")
+    print(f"Loading {args.n_splits}-fold seg + cls ensembles on {DEVICE} "
+          f"(arch from sidecar when present, else --seg_arch/--cls_arch)...")
     seg_ensemble = []
-    cls_ensemble = []
+    cls_ensemble = []  # list of (model, SelectorConfig)
     for fold in range(args.n_splits):
-        seg_paths = sorted(SEG_MODEL_DIR.glob(f"seg_fold_{fold}*.pth"))
-        if not seg_paths:
-            seg_paths = sorted(SEG_MODEL_DIR.glob(f"*fold_{fold}*.pth"))
-        if not seg_paths:
-            raise FileNotFoundError(f"Could not find seg model for fold {fold} in {SEG_MODEL_DIR} "
-                                    f"(tried seg_fold_{fold}*.pth and *fold_{fold}*)")
-        sm = smp.UnetPlusPlus(encoder_name="efficientnet-b4", in_channels=3, classes=1).to(DEVICE).eval()
-        sm.load_state_dict(torch.load(seg_paths[0], map_location=DEVICE))
-        seg_ensemble.append(sm)
+        seg_path = find_seg_fold_checkpoint(SEG_MODEL_DIR, fold)
+        seg_ensemble.append(load_seg_model(seg_path, DEVICE, arch=args.seg_arch,
+                                           encoder_name=args.seg_encoder))
 
-        cls_paths = sorted(CLS_MODEL_DIR.glob(f"cls_fold_{fold}*.pth"))
-        if not cls_paths:
-            cls_paths = sorted(CLS_MODEL_DIR.glob(f"*Fold{fold}*.pth"))
-        if not cls_paths:
-            raise FileNotFoundError(f"Could not find cls model for fold {fold} in {CLS_MODEL_DIR}")
-        cm = models.efficientnet_b4()
-        cm.classifier[1] = torch.nn.Linear(cm.classifier[1].in_features, 1)
-        cm.load_state_dict(torch.load(cls_paths[0], map_location=DEVICE))
-        cm.to(DEVICE).eval()
-        cls_ensemble.append(cm)
+        cls_path = find_cls_fold_checkpoint(CLS_MODEL_DIR, fold)
+        cls_cfg = selector_config_for(cls_path, arch=args.cls_arch, encoder_name=args.cls_encoder)
+        cls_ensemble.append((load_selector(cls_path, DEVICE, cfg=cls_cfg), cls_cfg))
 
+    CLS_SIZE = args.cls_img_size or cls_ensemble[0][1].img_size
     seg_trans = get_seg_transforms(SEG_SIZE)
     cls_trans = transforms.Compose([
         transforms.Resize((CLS_SIZE, CLS_SIZE)),
@@ -256,8 +265,8 @@ def main():
                 if crops:
                     cls_in = torch.stack(crops).to(DEVICE)
                     with torch.no_grad(), amp_ctx():
-                        c_preds = torch.stack([torch.sigmoid(m(cls_in)) for m in cls_models])
-                        mean_probs = torch.mean(c_preds, dim=0).squeeze(1).float().cpu().numpy()
+                        c_preds = torch.stack([frame_scores(m, cfg.arch, cls_in) for m, cfg in cls_models])
+                        mean_probs = torch.mean(c_preds, dim=0).float().cpu().numpy()
                     for slot_idx, bi in enumerate(crop_slots):
                         probs[bi] = float(mean_probs[slot_idx])
 
