@@ -32,8 +32,9 @@ from .sweep import pareto_front
 
 
 def measure_postproc_ms(img_size, iters=30, seed=0):
-    """Wall-clock ms/frame for largest-CC + ellipse-fit post-processing on a
-    representative blob mask at img_size (CPU, as in extraction)."""
+    """FALLBACK estimate: wall-clock ms/frame for largest-CC + ellipse-fit on a
+    synthetic blob mask at img_size (CPU, as in extraction). Preferred source is
+    the `postproc_ms` column that eval_cc measures on the REAL predicted masks."""
     rng = np.random.RandomState(seed)
     mask = np.zeros((img_size, img_size), dtype=np.uint8)
     r = int(0.4 * img_size)
@@ -59,9 +60,13 @@ def build_overview(sweep_csv, postproc_csv=None, preset="arch", include_unknown=
     df["in_grid"] = df["config"].isin(grid)
     if not include_unknown:
         df = df[df["in_grid"]].copy()  # drop rows not in the selected grid (e.g. reference configs)
+    measured = None
     if postproc_csv is not None and Path(postproc_csv).exists():
         pp = pd.read_csv(postproc_csv)
         df = df.merge(pp[["config", "iou_normal", "iou_cc", "iou_ellipse"]], on="config", how="left")
+        if "postproc_ms" in pp.columns:  # measured on real predictions by eval_cc
+            measured = pp[["config", "postproc_ms"]].rename(columns={"postproc_ms": "postproc_ms_measured"})
+            df = df.merge(measured, on="config", how="left")
     else:
         df["iou_normal"] = df["perf"]
         df["iou_cc"] = df["perf"]
@@ -69,11 +74,15 @@ def build_overview(sweep_csv, postproc_csv=None, preset="arch", include_unknown=
     postproc_cache = {}
     post_ms, total_ms = [], []
     for _, r in df.iterrows():
-        s = int(r["img_size"])
-        if s not in postproc_cache:
-            postproc_cache[s] = measure_postproc_ms(s)
-        post_ms.append(postproc_cache[s])
-        total_ms.append(float(r["latency_ms"]) + postproc_cache[s])
+        if measured is not None and pd.notna(r.get("postproc_ms_measured")):
+            ms = float(r["postproc_ms_measured"])  # measured on real predicted masks
+        else:
+            s = int(r["img_size"])
+            if s not in postproc_cache:
+                postproc_cache[s] = measure_postproc_ms(s)  # synthetic fallback only
+            ms = postproc_cache[s]
+        post_ms.append(ms)
+        total_ms.append(float(r["latency_ms"]) + ms)
     df["postproc_ms"] = post_ms
     df["latency_total_ms"] = total_ms
     return df

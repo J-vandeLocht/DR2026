@@ -233,8 +233,9 @@ def test_eval_cc_writes_csv_and_overlaid_bar_plot(tmp_path):
                   "--ann_csv", str(ann_csv), "--splits_csv", str(splits_csv), "--img_dir", str(img_dir),
                   "--num_workers", "0"])
     assert len(df) == 1
-    assert {"iou_normal", "iou_cc", "iou_ellipse", "delta_cc", "delta_ellipse"} <= set(df.columns)
+    assert {"iou_normal", "iou_cc", "iou_ellipse", "delta_cc", "delta_ellipse", "postproc_ms"} <= set(df.columns)
     assert 0 <= df["iou_normal"].iloc[0] <= 1 and 0 <= df["iou_cc"].iloc[0] <= 1
+    assert df["postproc_ms"].iloc[0] > 0  # measured on the real predicted masks
     assert (tmp_path / "sweep" / "sweep_results_postproc.csv").exists()
     assert (tmp_path / "sweep" / "overview_postproc.png").exists()
 
@@ -249,12 +250,13 @@ def test_overview_merges_postproc_and_adds_postproc_runtime(tmp_path):
         {"config": "setubi_768x8", "stage": "seg", "perf": 0.95, "params": 2e7, "flops": None, "latency_ms": 20.0, "img_size": 768, "arch": "unetpp"},
     ]).to_csv(sweep_dir / "sweep_results.csv", index=False)
     pd.DataFrame([
-        {"config": "unet_b0_256", "iou_normal": 0.70, "iou_cc": 0.72, "iou_ellipse": 0.73},
-        {"config": "unetpp_b0_256", "iou_normal": 0.60, "iou_cc": 0.61, "iou_ellipse": 0.62},
+        {"config": "unet_b0_256", "iou_normal": 0.70, "iou_cc": 0.72, "iou_ellipse": 0.73, "postproc_ms": 1.5},
+        {"config": "unetpp_b0_256", "iou_normal": 0.60, "iou_cc": 0.61, "iou_ellipse": 0.62, "postproc_ms": 2.5},
     ]).to_csv(sweep_dir / "sweep_results_postproc.csv", index=False)
     df = ov_main(["--sweep_dir", str(sweep_dir)])
     assert {"latency_total_ms", "postproc_ms", "iou_cc", "iou_ellipse"} <= set(df.columns)
     assert (df["latency_total_ms"] > df["latency_ms"]).all()
+    assert set(df["postproc_ms"]) == {1.5, 2.5}  # measured values from postproc CSV, not synthetic
     assert "setubi_768x8" not in set(df["config"])  # foreign rows filtered by default
     df_all = ov_main(["--sweep_dir", str(sweep_dir), "--include_unknown"])
     assert "setubi_768x8" in set(df_all["config"])

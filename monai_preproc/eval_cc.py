@@ -18,6 +18,7 @@ columns, plus the cost columns from the sweep CSV) and a bar plot
 """
 
 import argparse
+import time
 from pathlib import Path
 
 import cv2
@@ -73,13 +74,16 @@ def fit_ellipse_on_cc(pred_bool_np):
 
 def evaluate_fold_all(cfg, ckpt, ann_csv, splits_csv, img_dir, fold, device,
                       batch_size=8, num_workers=4):
-    """Micro IoU on fold-<fold> val for (normal, largest-CC, ellipse-on-CC) predictions."""
+    """Micro IoU on fold-<fold> val for (normal, largest-CC, ellipse-on-CC) predictions,
+    plus the measured postproc time (largest-CC + ellipse fit) on the REAL predicted
+    masks: returns (iou_normal, iou_cc, iou_ellipse, postproc_ms_per_image, n_images)."""
     _, val_df = load_seg_fold(ann_csv, splits_csv, fold)
     ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size))
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
     model = load_seg_model(ckpt, device, cfg=cfg)
     model.eval()
     counts = {k: 0 for k in ("tp_n", "fp_n", "fn_n", "tp_c", "fp_c", "fn_c", "tp_e", "fp_e", "fn_e")}
+    post_time, n_img = 0.0, 0
     with torch.no_grad():
         for batch in loader:
             imgs = batch["image"].to(device)
@@ -87,12 +91,15 @@ def evaluate_fold_all(cfg, ckpt, ann_csv, splits_csv, img_dir, fold, device,
             pred = (torch.sigmoid(model(imgs)) > 0.5).long()
             t, f, n, _ = binary_counts(pred, masks.long())
             counts["tp_n"] += int(t.sum()); counts["fp_n"] += int(f.sum()); counts["fn_n"] += int(n.sum())
-            pred_cc = torch.stack([torch.from_numpy(largest_cc_mask(pred[i, 0].cpu().numpy()))
-                                   for i in range(imgs.size(0))]).view(-1, 1, *pred.shape[2:]).long().to(device)
+            t0 = time.perf_counter()
+            cc_masks = [largest_cc_mask(pred[i, 0].cpu().numpy()) for i in range(imgs.size(0))]
+            ell_masks = [fit_ellipse_on_cc(pred[i, 0].cpu().numpy()) for i in range(imgs.size(0))]
+            post_time += time.perf_counter() - t0
+            n_img += imgs.size(0)
+            pred_cc = torch.stack([torch.from_numpy(m) for m in cc_masks]).view(-1, 1, *pred.shape[2:]).long().to(device)
             t, f, n, _ = binary_counts(pred_cc, masks.long())
             counts["tp_c"] += int(t.sum()); counts["fp_c"] += int(f.sum()); counts["fn_c"] += int(n.sum())
-            pred_ell = torch.stack([torch.from_numpy(fit_ellipse_on_cc(pred[i, 0].cpu().numpy()))
-                                    for i in range(imgs.size(0))]).view(-1, 1, *pred.shape[2:]).long().to(device)
+            pred_ell = torch.stack([torch.from_numpy(m) for m in ell_masks]).view(-1, 1, *pred.shape[2:]).long().to(device)
             t, f, n, _ = binary_counts(pred_ell, masks.long())
             counts["tp_e"] += int(t.sum()); counts["fp_e"] += int(f.sum()); counts["fn_e"] += int(n.sum())
     eps = 1e-7
@@ -102,7 +109,8 @@ def evaluate_fold_all(cfg, ckpt, ann_csv, splits_csv, img_dir, fold, device,
 
     return (iou(counts["tp_n"], counts["fp_n"], counts["fn_n"]),
             iou(counts["tp_c"], counts["fp_c"], counts["fn_c"]),
-            iou(counts["tp_e"], counts["fp_e"], counts["fn_e"]))
+            iou(counts["tp_e"], counts["fp_e"], counts["fn_e"]),
+            post_time / max(1, n_img) * 1000.0, n_img)
 
 
 def plot_postproc_bars(df, out_path):
@@ -161,6 +169,7 @@ def main(argv=None):
     for name in configs:
         models_dir = models_root / name / "seg"
         fold_ious = []
+        post_time, n_img = 0.0, 0
         for fold in args.folds:
             try:
                 ckpt = find_fold_checkpoint(models_dir, "seg_", fold)
@@ -168,11 +177,14 @@ def main(argv=None):
                 print(f"WARNING: no checkpoint for {name} fold {fold} in {models_dir} -- skipped")
                 continue
             cfg = load_config_for(ckpt, grid.get(name))
-            iou_n, iou_c, iou_e = evaluate_fold_all(cfg, ckpt, args.ann_csv, args.splits_csv,
-                                                   args.img_dir, fold, device,
-                                                   batch_size=args.batch_size, num_workers=args.num_workers)
+            iou_n, iou_c, iou_e, pms, n = evaluate_fold_all(cfg, ckpt, args.ann_csv, args.splits_csv,
+                                                           args.img_dir, fold, device,
+                                                           batch_size=args.batch_size, num_workers=args.num_workers)
             fold_ious.append((fold, iou_n, iou_c, iou_e))
-            print(f"{name} fold {fold}: normal {iou_n:.4f} | largest-CC {iou_c:.4f} | ellipse {iou_e:.4f}")
+            post_time += pms * n / 1000.0
+            n_img += n
+            print(f"{name} fold {fold}: normal {iou_n:.4f} | largest-CC {iou_c:.4f} | ellipse {iou_e:.4f} "
+                  f"| postproc {pms:.2f} ms/frame (measured on real predictions)")
         if not fold_ious:
             continue
         sweep_row = sweep_df[sweep_df["config"] == name].iloc[0]
@@ -180,6 +192,7 @@ def main(argv=None):
                      "img_size": int(sweep_row.get("img_size", 0)),
                      "params": int(sweep_row.get("params", 0)),
                      "latency_ms": sweep_row.get("latency_ms", np.nan),
+                     "postproc_ms": post_time / max(1, n_img) * 1000.0,
                      "iou_normal": float(np.mean([v[1] for v in fold_ious])),
                      "iou_cc": float(np.mean([v[2] for v in fold_ious])),
                      "iou_ellipse": float(np.mean([v[3] for v in fold_ious])),
