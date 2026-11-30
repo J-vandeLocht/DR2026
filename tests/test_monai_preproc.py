@@ -98,7 +98,9 @@ def test_checkpoint_roundtrip_with_sidecar(tmp_path):
         assert torch.allclose(loaded(x), model.eval()(x))
 
 
-def make_seg_fixture(tmp_path, n_train=4, n_val=2):
+def make_seg_fixture(tmp_path, n_train=4, n_val=2, n_folds=2):
+    """Cropping annotations + split CSV with the real per-fold structure: every frame
+    has a home fold (i % n_folds) where it is "val" and is "train" in all other folds."""
     img_dir = tmp_path / "frames"
     img_dir.mkdir()
     rows, split_rows = [], []
@@ -107,8 +109,10 @@ def make_seg_fixture(tmp_path, n_train=4, n_val=2):
         cv2.imwrite(str(img_dir / name), random_frame(seed=10 + i))
         rows.append({"filename": name, "center_x": 48, "center_y": 48,
                      "radius_x": 24, "radius_y": 24})
-        split_rows.append({"filename": name, "video_id": f"vid{i}", "fold": 0,
-                           "split": "train" if i < n_train else "val"})
+        home = i % n_folds
+        for fold in range(n_folds):
+            split_rows.append({"filename": name, "video_id": f"vid{i}", "fold": fold,
+                               "split": "val" if fold == home else "train"})
     ann_csv = tmp_path / "ann.csv"
     splits_csv = tmp_path / "splits.csv"
     pd.DataFrame(rows).to_csv(ann_csv, index=False)
@@ -279,3 +283,152 @@ def test_sweep_plot_only_rerenders_outputs(tmp_path):
     assert (out / "pareto.csv").exists() and (out / "overview.png").exists()
     pareto = pd.read_csv(out / "pareto.csv")
     assert set(zip(pareto["config"], pareto["stage"])) == {("a", "seg"), ("b", "seg"), ("b", "cls")}
+
+
+def tiny_cls_cfg(name="tiny_cls"):
+    return PreprocConfig(name=name, cls_arch="efficientnet", cls_backbone="efficientnet-b0",
+                         cls_img_size=64, cls_batch_size=2, epochs=1, patience=0, pretrained=False)
+
+
+def make_cls_fixture(tmp_path, n_frames=6, n_folds=2):
+    """Raw informative frames + an informative-frame split CSV (filename, video_id,
+    label, fold, split), like informative_frames/split_info_5fold_paxos2025_from_q5v3.csv:
+    every frame has a home fold (i % n_folds) where it is "val" and is "train" in all
+    other folds -- so cropping all val rows crops every frame exactly once."""
+    raw_dir = tmp_path / "frames_raw"
+    raw_dir.mkdir()
+    rows = []
+    for i in range(n_frames):
+        name = f"f{i:03d}.png"
+        cv2.imwrite(str(raw_dir / name), random_frame(seed=20 + i))
+        home = i % n_folds
+        for fold in range(n_folds):
+            rows.append({"filename": name, "video_id": f"vid{i}", "label": (i // 2) % 2,
+                         "fold": fold, "split": "val" if fold == home else "train"})
+    split_csv = tmp_path / "split_info.csv"
+    pd.DataFrame(rows).to_csv(split_csv, index=False)
+    return split_csv, raw_dir
+
+
+def _train_tiny_seg(tmp_path, folds=(0, 1)):
+    cfg = tiny_cfg()
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    seg_models_dir = tmp_path / "models" / "tiny" / "seg"
+    for fold in folds:
+        train_seg(cfg, fold, str(ann_csv), str(splits_csv), str(img_dir), str(seg_models_dir),
+                  epochs=1, batch_size=2, num_workers=0, device=torch.device("cpu"), log=lambda *a: None)
+    return cfg, seg_models_dir
+
+
+def test_cls_grid_loads(tmp_path):
+    from monai_preproc.configs import CLS_ARCH_GRID, CLS_GRIDS, load_cls_grid
+    grid = load_cls_grid(None)
+    assert set(grid) == set(CLS_ARCH_GRID) == set(CLS_GRIDS["cls"])
+    assert len(grid) == 12  # 4 backbones x 3 sizes
+    assert all(c.cls_arch == "efficientnet" and c.pretrained for c in grid.values())
+    assert {c.cls_img_size for c in grid.values()} == {256, 384, 512}
+    assert all(c.name.startswith("cls_") for c in grid.values())
+    override = tmp_path / "cls_grid.json"
+    override.write_text(json.dumps({"my_cls": {"cls_backbone": "efficientnet-b2", "cls_img_size": 384}}))
+    g2 = load_cls_grid(str(override))
+    assert g2["my_cls"].cls_backbone == "efficientnet-b2" and g2["my_cls"].cls_img_size == 384
+    assert set(g2) >= set(CLS_ARCH_GRID)
+
+
+def test_cls_model_forward_and_sidecar_roundtrip(tmp_path):
+    from monai_preproc.models import build_cls_model, load_cls_model
+    cfg = tiny_cls_cfg()
+    model = build_cls_model(cfg, pretrained=False)
+    x = torch.randn(2, 3, 64, 64)
+    with torch.no_grad():
+        assert model(x).shape == (2, 1)
+    ckpt = tmp_path / "cls_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    assert ckpt.with_suffix(".json").exists()
+    loaded = load_cls_model(ckpt, torch.device("cpu"))
+    with torch.no_grad():
+        assert torch.allclose(loaded(x), model.eval()(x))
+    try:
+        build_cls_model(PreprocConfig(name="bad", cls_backbone="resnet18"), pretrained=False)
+        raise AssertionError("expected ValueError for unknown cls_backbone")
+    except ValueError:
+        pass
+
+
+def test_crop_inf_uses_largest_cc_and_ellipse_fit(tmp_path, monkeypatch):
+    import monai_preproc.crop_inf as crop_mod
+    from monai_preproc.crop_inf import crop_inf_frames
+    cfg, seg_models_dir = _train_tiny_seg(tmp_path)
+    info_csv, raw_dir = make_cls_fixture(tmp_path)
+    crops_dir = tmp_path / "crops" / "tiny"
+    calls = {"n": 0}
+    orig = crop_mod.fit_ellipse_on_cc
+
+    def counting(mask):
+        calls["n"] += 1
+        return orig(mask)
+
+    monkeypatch.setattr(crop_mod, "fit_ellipse_on_cc", counting)
+    n_written, n_skipped = crop_inf_frames(cfg, seg_models_dir, str(info_csv), str(raw_dir),
+                                           str(crops_dir), folds=[0, 1], batch_size=2,
+                                           device=torch.device("cpu"), log=lambda *a: None)
+    assert n_written + n_skipped == 6  # all 6 frames (val row of their home fold)
+    assert calls["n"] == 6  # largest-CC + ellipse fit applied to every cropped frame
+    assert n_written == 6
+    files = list(crops_dir.rglob("*.png"))
+    assert len(files) == 6 and {p.parent.name for p in files} == {"0", "1"}
+    for p in files:
+        img = cv2.imread(str(p))
+        assert img is not None and img.shape[0] == img.shape[1]  # square crop
+
+
+def test_train_cls_and_evaluate_cls_end_to_end(tmp_path):
+    from monai_preproc.crop_inf import crop_inf_frames
+    from monai_preproc.train import train_cls
+    from monai_preproc.evaluate import evaluate_cls
+    cfg_seg, seg_models_dir = _train_tiny_seg(tmp_path)
+    info_csv, raw_dir = make_cls_fixture(tmp_path)
+    crops_dir = tmp_path / "crops" / "tiny"
+    crop_inf_frames(cfg_seg, seg_models_dir, str(info_csv), str(raw_dir), str(crops_dir),
+                    folds=[0, 1], batch_size=2, device=torch.device("cpu"), log=lambda *a: None)
+    cls_cfg = tiny_cls_cfg()
+    cls_models_dir = tmp_path / "models" / "tiny_cls" / "cls"
+    res = train_cls(cls_cfg, 0, str(info_csv), str(crops_dir), str(cls_models_dir),
+                    epochs=1, batch_size=2, num_workers=0, device=torch.device("cpu"), log=lambda *a: None)
+    assert Path(res["model"]).exists()
+    assert (cls_models_dir / "cls_fold_0.json").exists()
+    assert list((cls_models_dir / "runs" / "fold_0").glob("events.*")), "tensorboard events missing"
+    assert not (cls_models_dir / "vis").exists()  # no per-model visualization plots for cls
+    out_dir = tmp_path / "eval" / "tiny_cls" / "cls"
+    summary = evaluate_cls(cls_cfg, str(cls_models_dir), str(info_csv), str(crops_dir), str(out_dir),
+                           folds=[0], batch_size=2, num_workers=0, device=torch.device("cpu"),
+                           log=lambda *a: None)
+    assert {"pr_auc", "roc_auc", "f1", "acc", "params", "flops", "latency_ms",
+            "cls_img_size", "cls_arch", "cls_backbone"} <= set(summary.columns)
+    assert len(summary) == 1
+    for f in ["per_image_metrics.csv", "summary.csv", "bar_summary.csv"]:
+        assert (out_dir / f).exists(), f
+    assert not (out_dir / "classification_eval.png").exists()  # cls eval writes CSVs only
+
+
+def test_sweep_cls_stage_end_to_end(tmp_path):
+    from monai_preproc.sweep import run_sweep
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    info_csv, raw_dir = make_cls_fixture(tmp_path)
+    out_dir = tmp_path / "sweep"
+    cls_cfg = tiny_cls_cfg()
+    df = run_sweep(None, str(out_dir), folds=[0, 1], epochs=1, train=True, patience=0,
+                   ann_csv=str(ann_csv), splits_csv=str(splits_csv), img_dir=str(img_dir),
+                   num_workers=0, device=torch.device("cpu"), log=lambda *a: None,
+                   cls_grid={"tiny_cls": cls_cfg}, seg_config="tiny",
+                   seg_lookup_grid={"tiny": tiny_cfg()},
+                   info_split_csv=str(info_csv), info_img_dir=str(raw_dir))
+    assert len(df) == 1
+    row = df.iloc[0]
+    assert row["stage"] == "cls" and row["config"] == "tiny_cls" and row["seg_config"] == "tiny"
+    assert 0.0 <= row["perf"] <= 1.0 and row["params"] > 0
+    for f in ["sweep_results.csv", "pareto.csv", "overview.png"]:
+        assert (out_dir / f).exists(), f
+    assert (out_dir / "models" / "tiny" / "seg" / "seg_fold_0.pth").exists()  # seg trained on the fly
+    assert (out_dir / "models" / "tiny_cls" / "cls" / "cls_fold_0.pth").exists()
+    assert list((out_dir / "crops" / "tiny").rglob("*.png"))  # CC+ellipse crops cached per seg config

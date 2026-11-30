@@ -20,6 +20,9 @@ from monai.transforms import (Compose, Lambdad, Resized, ToTensord,
                               NormalizeIntensityd, RandFlipd, RandSpatialCropd,
                               RandAffined, RandGaussianSmoothd, RandScaleIntensityd,
                               RandAdjustContrastd)
+from torchvision import transforms as tv_transforms
+
+from misc.utils import apply_clahe_cv2
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
@@ -86,4 +89,33 @@ def seg_train_transforms(img_size):
         Lambdad(keys="image", func=to_float_01),
         Lambdad(keys="mask", func=lambda m: m.float()),
         _normalize(),
+    ])
+
+
+def cls_train_transforms(img_size):
+    """Informative-frame classifier train chain -- identical to
+    informative_frames/classify_frames.py get_train_transforms: Resize, CLAHE,
+    h/v flips, 90 deg rotation, ToTensor, ImageNet normalize (PIL-based)."""
+    s = int(img_size)
+    return tv_transforms.Compose([
+        tv_transforms.Resize((s, s)),
+        tv_transforms.Lambda(apply_clahe_cv2),
+        tv_transforms.RandomHorizontalFlip(),
+        tv_transforms.RandomVerticalFlip(),
+        tv_transforms.RandomRotation(90),
+        tv_transforms.ToTensor(),
+        tv_transforms.Normalize(list(IMAGENET_MEAN), list(IMAGENET_STD)),
+    ])
+
+
+def cls_val_transforms(img_size):
+    """Informative-frame classifier eval chain -- identical to
+    informative_frames/classify_frames.py get_val_transforms: Resize, CLAHE,
+    ToTensor, ImageNet normalize (PIL-based)."""
+    s = int(img_size)
+    return tv_transforms.Compose([
+        tv_transforms.Resize((s, s)),
+        tv_transforms.Lambda(apply_clahe_cv2),
+        tv_transforms.ToTensor(),
+        tv_transforms.Normalize(list(IMAGENET_MEAN), list(IMAGENET_STD)),
     ])

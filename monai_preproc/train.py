@@ -12,6 +12,8 @@ everything outside the predicted mask blacked out) saved on every new best val
 IoU under <out_dir>/vis/.
 
     python -u -m monai_preproc.train --config flexunet_b4_768 --fold 0
+    python -u -m monai_preproc.train --stage cls --config cls_b4_512 --fold 0 \
+        --crops_dir results/monai_sweep/crops/unet_b1_768
     tensorboard --logdir monai_preproc/models/seg/runs
 """
 
@@ -25,14 +27,17 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import torch
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torch.utils.tensorboard import SummaryWriter
 from monai.losses import DiceLoss
+from sklearn.metrics import (accuracy_score, auc, f1_score, precision_recall_curve,
+                             precision_score, recall_score, roc_auc_score)
 
-from .configs import GRIDS, load_grid
-from .data import MonaiFundusDataset, load_seg_fold
-from .models import build_seg_model, save_checkpoint
-from .transforms import seg_train_transforms, seg_val_transforms, IMAGENET_MEAN, IMAGENET_STD
+from .configs import CLS_GRIDS, GRIDS, load_cls_grid, load_grid
+from .data import ClsDataset, MonaiFundusDataset, build_cls_samples, load_seg_fold
+from .models import build_cls_model, build_seg_model, save_checkpoint
+from .transforms import (IMAGENET_MEAN, IMAGENET_STD, cls_train_transforms, cls_val_transforms,
+                         seg_train_transforms, seg_val_transforms)
 
 
 def seed_everything(seed):
@@ -173,11 +178,124 @@ def train_seg(cfg, fold, ann_csv, splits_csv, img_dir, out_dir, epochs=None, bat
             "epochs_run": len(history), "model": str(model_path), "history": history}
 
 
+def train_cls(cfg, fold, split_csv, crops_dir, out_dir, epochs=None, batch_size=None, lr=None,
+              patience=None, amp=False, num_workers=4, device=None, seed=42, log=print):
+    """Train the informative-frame classifier (cls stage) for one fold.
+
+    Mirrors train_seg + informative_frames/classify_frames.py: fold i trains on the
+    rows fold==i & split=="train" of the informative-frame split CSV over the frames
+    cropped by monai_preproc.crop_inf (crops_dir/<label>/<filename>) and validates on
+    fold==i & split=="val". EfficientNet classifier (cfg.cls_backbone) with a 1-logit
+    head, BCEWithLogitsLoss, class-weighted sampler, Adam(lr), optional AMP, TensorBoard
+    (<out_dir>/runs/fold_<i>), early stopping (patience); best-val-PR-AUC checkpoint
+    saved as <out_dir>/cls_fold_<fold>.pth (+ .json config sidecar). No per-model
+    visualization plots for the cls stage (only TensorBoard scalars).
+    """
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    use_amp = amp and device.type == "cuda"
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    seed_everything(seed)
+    epochs = cfg.epochs if epochs is None else epochs
+    batch_size = cfg.cls_batch_size if batch_size is None else batch_size
+    lr = cfg.lr if lr is None else lr
+    patience = cfg.patience if patience is None else patience
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    train_samples = build_cls_samples(fold, "train", crops_dir, split_csv)
+    val_samples = build_cls_samples(fold, "val", crops_dir, split_csv)
+    if not train_samples or not val_samples:
+        raise RuntimeError(f"fold {fold}: empty train ({len(train_samples)}) or val ({len(val_samples)}) "
+                           f"-- run monai_preproc.crop_inf first (crops_dir={crops_dir})")
+    train_labels = np.array([y for _, y in train_samples])
+    class_count = np.array([len(np.where(train_labels == t)[0]) for t in np.unique(train_labels)])
+    samples_weight = torch.from_numpy(np.array([1.0 / class_count[t] for t in train_labels]))
+    sampler = WeightedRandomSampler(samples_weight.type("torch.DoubleTensor"), len(samples_weight))
+    pin = device.type == "cuda"
+    train_loader = DataLoader(ClsDataset(train_samples, cls_train_transforms(cfg.cls_img_size)),
+                              batch_size=batch_size, sampler=sampler, num_workers=num_workers, pin_memory=pin)
+    val_loader = DataLoader(ClsDataset(val_samples, cls_val_transforms(cfg.cls_img_size)),
+                            batch_size=batch_size, shuffle=False, num_workers=num_workers, pin_memory=pin)
+    log(f"fold={fold}: {len(train_samples)} train / {len(val_samples)} val frames "
+        f"(cls: {cfg.cls_arch}/{cfg.cls_backbone} @ {cfg.cls_img_size}, pretrained={cfg.pretrained})")
+
+    model = build_cls_model(cfg).to(device)
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    loss_fn = torch.nn.BCEWithLogitsLoss()
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp)
+
+    writer = SummaryWriter(log_dir=str(out_dir / "runs" / f"fold_{fold}"))
+    model_path = out_dir / f"cls_fold_{fold}.pth"
+    best_pr_auc, best_epoch, since_best, history = -1.0, -1, 0, []
+    for epoch in range(epochs):
+        model.train()
+        losses = []
+        for imgs, lbls in train_loader:
+            imgs = imgs.to(device)
+            lbls = lbls.to(device).float().view(-1, 1)
+            optimizer.zero_grad()
+            with torch.autocast(device_type="cuda", enabled=use_amp):
+                loss = loss_fn(model(imgs), lbls)
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            losses.append(loss.item())
+
+        model.eval()
+        y_true, y_probs = [], []
+        with torch.no_grad(), torch.autocast(device_type="cuda", enabled=use_amp):
+            for imgs, lbls in val_loader:
+                imgs = imgs.to(device)
+                out = model(imgs)
+                y_probs.extend(torch.sigmoid(out).view(-1).cpu().numpy())
+                y_true.extend(lbls.numpy())
+        y_true, y_probs = np.array(y_true), np.array(y_probs)
+        y_pred = (y_probs > 0.5).astype(float)
+        acc = accuracy_score(y_true, y_pred)
+        f1 = f1_score(y_true, y_pred, zero_division=0)
+        prec = precision_score(y_true, y_pred, zero_division=0)
+        rec = recall_score(y_true, y_pred, zero_division=0)
+        roc = roc_auc_score(y_true, y_probs) if len(np.unique(y_true)) > 1 else 0.5
+        p_curve, r_curve, _ = precision_recall_curve(y_true, y_probs)
+        pr_auc = float(auc(r_curve, p_curve))
+        mean_loss = float(np.mean(losses))
+        history.append({"epoch": epoch, "train_loss": mean_loss, "val_pr_auc": pr_auc,
+                        "val_roc_auc": float(roc), "val_f1": float(f1), "val_acc": float(acc)})
+        writer.add_scalar("train/loss", mean_loss, epoch)
+        writer.add_scalar("val/pr_auc", pr_auc, epoch)
+        writer.add_scalar("val/roc_auc", float(roc), epoch)
+        writer.add_scalar("val/f1", float(f1), epoch)
+        writer.add_scalar("val/acc", float(acc), epoch)
+        log(f"fold {fold} epoch {epoch + 1}/{epochs} | train loss {mean_loss:.4f} | "
+            f"val PR-AUC {pr_auc:.4f} | ROC-AUC {roc:.4f} | F1 {f1:.4f}")
+
+        if pr_auc > best_pr_auc:
+            best_pr_auc, best_epoch, since_best = pr_auc, epoch, 0
+            save_checkpoint(model, cfg, model_path)
+            writer.add_scalar("best/val_pr_auc", best_pr_auc, epoch)
+            log(f"   -> new best val PR-AUC {best_pr_auc:.4f}: saved {model_path.name}")
+        else:
+            since_best += 1
+            if patience > 0 and since_best >= patience:
+                log(f"   -> early stopping: val PR-AUC did not improve for {patience} epochs")
+                break
+    writer.close()
+    log(f"fold {fold} finished after {len(history)}/{epochs} epochs | best val PR-AUC {best_pr_auc:.4f} "
+        f"(epoch {best_epoch + 1})")
+    return {"fold": fold, "best_val_pr_auc": best_pr_auc, "best_epoch": best_epoch,
+            "epochs_run": len(history), "model": str(model_path), "history": history}
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--stage", choices=["seg", "cls"], default="seg",
+                        help="seg = fundus cropping (default), cls = informative-frame classifier.")
     parser.add_argument("--config", type=str, default=None, help="Name from the grid (default: first grid entry).")
-    parser.add_argument("--preset", choices=sorted(GRIDS), default="arch", help="Named grid to take --config from.")
-    parser.add_argument("--grid", type=str, default=None, help="Optional JSON file overriding/extending the grid.")
+    parser.add_argument("--preset", choices=sorted(GRIDS), default="arch", help="Named seg grid to take --config from.")
+    parser.add_argument("--grid", type=str, default=None, help="Optional JSON file overriding/extending the seg grid.")
+    parser.add_argument("--cls_preset", choices=sorted(CLS_GRIDS), default="cls", help="Named cls grid to take --config from.")
+    parser.add_argument("--cls_grid", type=str, default=None, help="Optional JSON file overriding/extending the cls grid.")
     parser.add_argument("--fold", type=int, default=0)
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--batch_size", type=int, default=None)
@@ -190,9 +308,23 @@ def main(argv=None):
     parser.add_argument("--ann_csv", type=str, default="cropping/annotations_cropping_2025.csv")
     parser.add_argument("--splits_csv", type=str, default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
     parser.add_argument("--img_dir", type=str, default="cropping/frames_to_annotate_larger")
+    parser.add_argument("--info_split_csv", type=str,
+                        default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv",
+                        help="(cls stage) informative-frame split CSV.")
+    parser.add_argument("--crops_dir", type=str, default="results/monai_sweep/crops",
+                        help="(cls stage) crops dir written by monai_preproc.crop_inf.")
     parser.add_argument("--out_dir", type=str, default="monai_preproc/models/seg")
     args = parser.parse_args(argv)
 
+    if args.stage == "cls":
+        if args.out_dir == "monai_preproc/models/seg":
+            args.out_dir = "monai_preproc/models/cls"
+        grid = load_cls_grid(args.cls_grid, preset=args.cls_preset)
+        cfg = grid[args.config] if args.config else next(iter(grid.values()))
+        return train_cls(cfg, args.fold, args.info_split_csv, args.crops_dir, args.out_dir,
+                         epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+                         patience=args.patience, amp=args.amp, num_workers=args.num_workers,
+                         seed=args.seed)
     grid = load_grid(args.grid, preset=args.preset)
     cfg = grid[args.config] if args.config else next(iter(grid.values()))
     return train_seg(cfg, args.fold, args.ann_csv, args.splits_csv, args.img_dir, args.out_dir,

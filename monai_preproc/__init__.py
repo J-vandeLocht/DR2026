@@ -9,6 +9,8 @@ Nothing in the existing cropping/, informative_frames/, data/ or scripts/
 packages is modified by this package.
 """
 
-from .configs import PreprocConfig, DEFAULT_GRID, ARCH_GRID, GRIDS, load_grid
+from .configs import (PreprocConfig, DEFAULT_GRID, ARCH_GRID, GRIDS, load_grid,
+                      CLS_ARCH_GRID, CLS_GRIDS, load_cls_grid)
 
-__all__ = ["PreprocConfig", "DEFAULT_GRID", "ARCH_GRID", "GRIDS", "load_grid"]
+__all__ = ["PreprocConfig", "DEFAULT_GRID", "ARCH_GRID", "GRIDS", "load_grid",
+           "CLS_ARCH_GRID", "CLS_GRIDS", "load_cls_grid"]
