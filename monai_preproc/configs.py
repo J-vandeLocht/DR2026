@@ -1,23 +1,34 @@
-"""Named segmentation configurations for the MONAI pipeline and the cost/performance sweep.
+"""Named configurations for the MONAI pre-processing pipeline and the cost/performance sweep.
 
-A PreprocConfig fully determines the segmentation stage (the informative-frame
-classifier is a separate pipeline and is re-added later):
-  arch: "unet" (MONAI UNet, configurable channels/strides) or "flexunet"
-        (MONAI FlexibleUNet with an ImageNet-pretrained EfficientNet encoder --
-        the MONAI counterpart of cropping/'s smp.UnetPlusPlus(EfficientNet-B4))
-  seg_shape_loss_weight: weight of the ellipse shape-prior loss on top of the
-        Dice loss (0.0 = plain Dice, exactly like cropping/train_segmentation.py)
+A PreprocConfig fully determines BOTH stages of the pipeline:
+  seg stage (fundus cropping): seg_arch "unet" (MONAI UNet, from scratch,
+        configurable channels/strides), "flexunet" (MONAI FlexibleUNet: UNet-style
+        decoder on an ImageNet-pretrained EfficientNet encoder) or "unetpp"
+        (smp.UnetPlusPlus with an ImageNet-pretrained EfficientNet encoder, like
+        cropping/); the cls stage crops the raw informative frames with whichever
+        seg config is selected (--seg_config, e.g. "unet_b1_768" or any "unetpp_*"
+        entry of ARCH_GRID) via the per-fold checkpoints' .json sidecars.
+  cls stage (informative-frame classifier): cls_arch "efficientnet" (torchvision
+        EfficientNet classifier with a 1-logit head -- the
+        informative_frames/classify_frames.py model family) with cls_backbone
+        ("efficientnet-b0".."-b4") and cls_img_size.
 
-Training hyperparameters mirror cropping/train_segmentation.py (the original
-UNet++ pipeline): Adam(lr=1e-4), batch_size=4, epochs=40, Dice loss from logits,
-best-val-micro-IoU checkpoint seg_fold_<fold>.pth; early stopping (patience=3,
-0 disables) and TensorBoard logging are added on top in train.py.
+Training hyperparameters mirror cropping/train_segmentation.py and
+informative_frames/classify_frames.py: Adam(lr), epochs, patience (early
+stopping, 0 disables) and TensorBoard logging in train.py; seg uses Dice loss
+from logits + best-val-micro-IoU checkpoint seg_fold_<fold>.pth, cls uses BCE
+loss + best-val-PR-AUC checkpoint cls_fold_<fold>.pth; both with a .json config
+sidecar.
 
 DEFAULT_GRID is the original mixed grid (UNet vs FlexibleUNet comparison).
-FLEXUNET_GRID is the FlexibleUNet-only architecture search used by
-monai_preproc.sweep by default (--preset flexunet). load_grid selects a named
-grid (GRIDS[preset]) and optionally extends/overrides it from a JSON file
-({name: {field: value, ...}}).
+ARCH_GRID is the seg sweep's default preset ("arch"): a grid search over UNet
+("flexunet") vs UNet++ ("unetpp"), both with ImageNet-pretrained EfficientNet
+encoders, across backbone x input-size combinations. All entries use
+pretrained=True -- training from scratch does not make sense for this task.
+CLS_ARCH_GRID is the cls sweep's default preset ("cls"): a grid search over the
+informative-frame classifier backbones x input sizes. load_grid / load_cls_grid
+select a named grid (GRIDS/CLS_GRIDS[preset]) and optionally extend/override it
+from a JSON file ({name: {field: value, ...}}).
 """
 
 import json
@@ -34,11 +45,14 @@ class PreprocConfig:
     seg_channels: tuple = (32, 64, 128, 256, 512)
     seg_strides: tuple = (2, 2, 2, 2)
     seg_img_size: int = 768
-    seg_shape_loss_weight: float = 0.0
     batch_size: int = 4
     lr: float = 1e-4
     epochs: int = 40
     patience: int = 3
+    cls_arch: str = "efficientnet"
+    cls_backbone: str = "efficientnet-b4"
+    cls_img_size: int = 512
+    cls_batch_size: int = 16
 
     def to_dict(self):
         d = asdict(self)
@@ -85,46 +99,30 @@ DEFAULT_GRID = {
     ),
 }
 
-FLEXUNET_GRID = {
-    "flexunet_b0_256": PreprocConfig(
-        name="flexunet_b0_256",
-        seg_arch="flexunet", seg_backbone="efficientnet-b0", seg_img_size=256,
-        batch_size=16, pretrained=True,
-    ),
-    "flexunet_b0_384": PreprocConfig(
-        name="flexunet_b0_384",
-        seg_arch="flexunet", seg_backbone="efficientnet-b0", seg_img_size=384,
-        batch_size=8, pretrained=True,
-    ),
-    "flexunet_b1_384": PreprocConfig(
-        name="flexunet_b1_384",
-        seg_arch="flexunet", seg_backbone="efficientnet-b1", seg_img_size=384,
-        batch_size=8, pretrained=True,
-    ),
-    "flexunet_b1_512": PreprocConfig(
-        name="flexunet_b1_512",
-        seg_arch="flexunet", seg_backbone="efficientnet-b1", seg_img_size=512,
-        pretrained=True,
-    ),
-    "flexunet_b2_512": PreprocConfig(
-        name="flexunet_b2_512",
-        seg_arch="flexunet", seg_backbone="efficientnet-b2", seg_img_size=512,
-        pretrained=True,
-    ),
-    "flexunet_b4_768": PreprocConfig(
-        name="flexunet_b4_768",
-        seg_arch="flexunet", seg_backbone="efficientnet-b4", seg_img_size=768,
-        pretrained=True,
-    ),
-}
+ARCH_GRID = {}
+for _arch, _tag in (("flexunet", "unet"), ("unetpp", "unetpp")):
+    for _bb in ("efficientnet-b0", "efficientnet-b1", "efficientnet-b2", "efficientnet-b4"):
+        for _s in (256, 384, 512, 768):
+            _name = f"{_tag}_{_bb.replace('efficientnet-', '')}_{_s}"
+            _bs = 16 if _s == 256 else (8 if _s <= 512 else 4)
+            ARCH_GRID[_name] = PreprocConfig(name=_name, seg_arch=_arch, seg_backbone=_bb,
+                                             seg_img_size=_s, batch_size=_bs, pretrained=True)
 
-GRIDS = {"default": DEFAULT_GRID, "flexunet": FLEXUNET_GRID}
+GRIDS = {"default": DEFAULT_GRID, "arch": ARCH_GRID}
+
+CLS_ARCH_GRID = {}
+for _bb in ("efficientnet-b0", "efficientnet-b1", "efficientnet-b2", "efficientnet-b4"):
+    for _s in (256, 384, 512):
+        _name = f"cls_{_bb.replace('efficientnet-', '')}_{_s}"
+        _bs = 32 if _s == 256 else (16 if _s == 384 else 8)
+        CLS_ARCH_GRID[_name] = PreprocConfig(name=_name, cls_arch="efficientnet", cls_backbone=_bb,
+                                             cls_img_size=_s, cls_batch_size=_bs, pretrained=True)
+
+CLS_GRIDS = {"cls": CLS_ARCH_GRID}
 
 
-def load_grid(path=None, preset="default"):
-    """GRIDS[preset] (default: DEFAULT_GRID), optionally overridden/extended
-    by a JSON file of {name: {...}}."""
-    grid = {k: PreprocConfig(**v.to_dict()) for k, v in GRIDS[preset].items()}
+def _load_grid_from(grids, path, preset):
+    grid = {k: PreprocConfig(**v.to_dict()) for k, v in grids[preset].items()}
     if path:
         extra = json.loads(Path(path).read_text())
         for name, fields in extra.items():
@@ -133,3 +131,15 @@ def load_grid(path=None, preset="default"):
             base["name"] = name
             grid[name] = PreprocConfig.from_dict(base)
     return grid
+
+
+def load_grid(path=None, preset="default"):
+    """GRIDS[preset] (default: DEFAULT_GRID), optionally overridden/extended
+    by a JSON file of {name: {...}}."""
+    return _load_grid_from(GRIDS, path, preset)
+
+
+def load_cls_grid(path=None, preset="cls"):
+    """CLS_GRIDS[preset] (default: CLS_ARCH_GRID), optionally overridden/extended
+    by a JSON file of {name: {...}}."""
+    return _load_grid_from(CLS_GRIDS, path, preset)
