@@ -1,10 +1,10 @@
-"""Crop the raw informative frames with a swept seg config, for the cls stage.
+"""Crop the raw informative frames with the CHOSEN seg config (one file, one step).
 
-The seg config is chosen by name from the seg grid (ARCH_GRID): e.g. --seg_config
-unet_b1_768 (MONAI FlexibleUNet b1 @ 768) or any unetpp_* entry (smp.UnetPlusPlus) --
-the per-fold checkpoints' .json sidecars decide the exact architecture, so UNet and
-UNet++ seg models are interchangeable here. Checkpoints are read from
-<models_dir>/seg_fold_<i>.pth (default models root: <sweep out_dir>/models/<seg_config>/seg).
+This file takes the seg checkpoints of the first (seg) grid search as they are saved
+under results/monai_sweep_full5/models/<seg_config>/seg/seg_fold_<i>.pth (+ .json
+sidecars) -- it NEVER (re-)trains the seg model. The seg config is chosen by name
+(--seg_config, default unet_b1_768 = MONAI FlexibleUNet b1 @ 768; any unetpp_* entry
+= smp.UnetPlusPlus works too, the sidecar decides the architecture).
 
 Every labeled frame of the informative-frame split CSV
 (informative_frames/split_info_5fold_paxos2025_from_q5v3.csv: filename, video_id,
@@ -18,12 +18,15 @@ CONNECTED COMPONENT is kept and an ELLIPSE is fitted on that CC's contour
 (cv2.fitEllipse, as in eval_cc.fit_ellipse_on_cc -- the rendered ellipse is the mask,
 falling back to the CC itself); a square crop around the mask's bounding box is
 written to <out_dir>/<label>/<filename> (ImageFolder layout, like
-informative_frames/frames_cropped). Existing crops are skipped, so the cls sweep can
-reuse one crops dir per seg config.
+informative_frames/frames_cropped). Existing crops are skipped, so re-runs are cheap.
+The crops live in their own folder (default results/monai_sweep_cls/crops/<seg_config>/),
+separate from the seg sweep output; the cls grid search (monai_preproc/sweep_cls.py)
+reads them from there.
 
-    python -u -m monai_preproc.crop_inf --seg_config unet_b1_768 \
-        --models_dir results/monai_sweep/models/unet_b1_768/seg \
-        --out_dir results/monai_sweep/crops/unet_b1_768
+    python -u -m monai_preproc.crop_inf --seg_config unet_b1_768
+    # = python -u -m monai_preproc.crop_inf --seg_config unet_b1_768 \
+    #     --seg_models_root results/monai_sweep_full5/models \
+    #     --out_dir results/monai_sweep_cls/crops/unet_b1_768
 """
 
 import argparse
@@ -130,27 +133,44 @@ def crop_inf_frames(seg_cfg, seg_models_dir, split_csv, input_dir, out_dir,
     return total_written, total_skipped
 
 
+DEFAULT_SEG_CONFIG = "unet_b1_768"
+DEFAULT_SEG_MODELS_ROOT = "results/monai_sweep_full5/models"
+DEFAULT_OUT_DIR = "results/monai_sweep_cls/crops"
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--seg_config", type=str, required=True,
-                        help="Seg config name from the seg grid (e.g. unet_b1_768 or unetpp_b1_768).")
+    parser.add_argument("--seg_config", type=str, default=DEFAULT_SEG_CONFIG,
+                        help="Seg config name (the best one of the first grid search), e.g. "
+                             "unet_b1_768 or unetpp_b1_768. Hard-code your choice here if you like.")
     parser.add_argument("--seg_preset", choices=sorted(GRIDS), default="arch")
     parser.add_argument("--seg_grid", type=str, default=None, help="JSON overriding/extending the seg grid.")
-    parser.add_argument("--models_dir", type=str, required=True,
-                        help="Dir with the seg checkpoints seg_fold_<i>.pth (+ .json sidecars), "
-                             "e.g. results/monai_sweep/models/<seg_config>/seg.")
+    parser.add_argument("--seg_models_root", type=str, default=DEFAULT_SEG_MODELS_ROOT,
+                        help="Root with the seg checkpoints of the first grid search; the seg "
+                             "models of --seg_config are read from <root>/<seg_config>/seg/ "
+                             "(never retrained).")
+    parser.add_argument("--models_dir", type=str, default=None,
+                        help="Explicit seg checkpoint dir (overrides --seg_models_root/<seg_config>/seg).")
     parser.add_argument("--split_csv", type=str,
                         default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv")
     parser.add_argument("--input_dir", type=str, default="data/informative_frames/frames_raw_extract",
                         help="Raw Paxos2025 frame folder.")
-    parser.add_argument("--out_dir", type=str, required=True,
-                        help="Output crops dir; frames land in <out_dir>/<label>/<filename>.")
+    parser.add_argument("--out_dir", type=str, default=None,
+                        help=f"Output crops dir (default: {DEFAULT_OUT_DIR}/<seg_config>); frames "
+                             "land in <out_dir>/<label>/<filename>.")
     parser.add_argument("--folds", type=int, nargs="+", default=[0, 1, 2, 3, 4])
     parser.add_argument("--batch_size", type=int, default=16)
     args = parser.parse_args(argv)
 
+    models_dir = args.models_dir or str(Path(args.seg_models_root) / args.seg_config / "seg")
+    for fold in args.folds:
+        if not list(Path(models_dir).glob(f"seg_fold_{fold}*.pth")):
+            raise SystemExit(f"no seg checkpoint for fold {fold} in {models_dir} -- this step uses the "
+                             f"checkpoints saved by the first grid search ({args.seg_models_root}); "
+                             f"it never (re-)trains the seg model")
+    out_dir = args.out_dir or str(Path(DEFAULT_OUT_DIR) / args.seg_config)
     seg_cfg = load_grid(args.seg_grid, preset=args.seg_preset)[args.seg_config]
-    return crop_inf_frames(seg_cfg, args.models_dir, args.split_csv, args.input_dir, args.out_dir,
+    return crop_inf_frames(seg_cfg, models_dir, args.split_csv, args.input_dir, out_dir,
                            folds=args.folds, batch_size=args.batch_size)
 
 

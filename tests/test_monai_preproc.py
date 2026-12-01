@@ -411,24 +411,40 @@ def test_train_cls_and_evaluate_cls_end_to_end(tmp_path):
     assert not (out_dir / "classification_eval.png").exists()  # cls eval writes CSVs only
 
 
-def test_sweep_cls_stage_end_to_end(tmp_path):
-    from monai_preproc.sweep import run_sweep
-    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+def test_sweep_cls_requires_existing_crops(tmp_path):
+    from monai_preproc.sweep_cls import run_cls_sweep
+    info_csv, _ = make_cls_fixture(tmp_path)
+    try:
+        run_cls_sweep({"tiny_cls": tiny_cls_cfg()}, str(tmp_path / "out"), folds=[0],
+                      seg_config="tiny", crops_dir=str(tmp_path / "no_crops"),
+                      info_split_csv=str(info_csv), train=True, num_workers=0,
+                      device=torch.device("cpu"), log=lambda *a: None)
+        raise AssertionError("expected RuntimeError for missing crops")
+    except RuntimeError as e:
+        assert "crop_inf" in str(e)  # error points at the one-time crop step, never retraining seg
+
+
+def test_sweep_cls_end_to_end(tmp_path):
+    from monai_preproc.crop_inf import crop_inf_frames
+    from monai_preproc.sweep_cls import run_cls_sweep
+    # stand-in for the monai_sweep_full5 seg checkpoints: tiny seg models per fold
+    cfg_seg, seg_models_dir = _train_tiny_seg(tmp_path)
     info_csv, raw_dir = make_cls_fixture(tmp_path)
-    out_dir = tmp_path / "sweep"
+    out_dir = tmp_path / "cls_out"
+    crops_dir = out_dir / "crops" / "tiny"  # default layout: <out_dir>/crops/<seg_config>
+    crop_inf_frames(cfg_seg, seg_models_dir, str(info_csv), str(raw_dir), str(crops_dir),
+                    folds=[0, 1], batch_size=2, device=torch.device("cpu"), log=lambda *a: None)
     cls_cfg = tiny_cls_cfg()
-    df = run_sweep(None, str(out_dir), folds=[0, 1], epochs=1, train=True, patience=0,
-                   ann_csv=str(ann_csv), splits_csv=str(splits_csv), img_dir=str(img_dir),
-                   num_workers=0, device=torch.device("cpu"), log=lambda *a: None,
-                   cls_grid={"tiny_cls": cls_cfg}, seg_config="tiny",
-                   seg_lookup_grid={"tiny": tiny_cfg()},
-                   info_split_csv=str(info_csv), info_img_dir=str(raw_dir))
+    df = run_cls_sweep({"tiny_cls": cls_cfg}, str(out_dir), folds=[0, 1], seg_config="tiny",
+                       crops_dir=str(crops_dir), info_split_csv=str(info_csv),
+                       epochs=1, patience=0, train=True, num_workers=0,
+                       device=torch.device("cpu"), log=lambda *a: None)
     assert len(df) == 1
     row = df.iloc[0]
     assert row["stage"] == "cls" and row["config"] == "tiny_cls" and row["seg_config"] == "tiny"
     assert 0.0 <= row["perf"] <= 1.0 and row["params"] > 0
     for f in ["sweep_results.csv", "pareto.csv", "overview.png"]:
-        assert (out_dir / f).exists(), f
-    assert (out_dir / "models" / "tiny" / "seg" / "seg_fold_0.pth").exists()  # seg trained on the fly
+        assert (out_dir / f).exists(), f  # cls outputs in their own folder
     assert (out_dir / "models" / "tiny_cls" / "cls" / "cls_fold_0.pth").exists()
-    assert list((out_dir / "crops" / "tiny").rglob("*.png"))  # CC+ellipse crops cached per seg config
+    assert not (out_dir / "models" / "tiny" / "seg").exists()  # cls sweep never retrains seg
+    assert list((out_dir / "crops" / "tiny").rglob("*.png"))  # crop folder kept under the cls out dir
