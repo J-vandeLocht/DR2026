@@ -61,6 +61,7 @@ blacked out; also logged to TensorBoard as `val/best_masked`).
 | `vis_seg.py` | `python -m monai_preproc.vis_seg --config NAME --folds 0 1` — per-fold val prediction figures (input | GT | pred | TP/FP/FN + fitted ellipses) |
 | `eval_cc.py` | `python -m monai_preproc.eval_cc --sweep_csv results/monai_sweep_full5/sweep_results.csv` — re-evaluates every swept config three ways: normal (thr 0.5), largest-connected-component (as during extraction, imported from `informative_frames.crop_frames`), and ellipse-fit on that CC (`cv2.fitEllipse` on its contour — fast least-squares, no Hough); writes `sweep_results_postproc.csv` (incl. `postproc_ms` timed on the real predictions) + `overview_postproc.png` (three overlaid bars per config, mean over folds) |
 | `overview.py` | `python -m monai_preproc.overview --sweep_dir results/monai_sweep_full5` — merges the sweep CSV with the postproc CSV (which now carries `postproc_ms` measured on the **real** predicted masks by eval_cc; synthetic estimate only as fallback) and plots perf vs **total** runtime (`overview_cc.csv` + `overview_cc.png`, Pareto front on the CC series) |
+| `export_mobile.py` | `python -m monai_preproc.export_mobile --stage seg|cls --checkpoint .../seg_fold_0.pth` — traces a fold checkpoint at a fixed `[1,3,S,S]` input and saves a TorchScript-Lite `.ptl` for Android (PyTorch Mobile), plus an eager-vs-exported parity check on val frames/crops |
 
 Shell entry points (additive): `scripts/monai_sweep.sh` (sweep),
 `scripts/monai_vis_seg.sh` (val-prediction plots), `scripts/monai_eval_cc.sh`
@@ -128,6 +129,7 @@ Extend or override a grid with a JSON file:
 `train.py` / `evaluate.py` / `vis_seg.py` take the same `--preset`/`--grid` flags
 to address configs by name.
 
+<<<<<<< HEAD
 ## Cls stage: informative-frame classifier grid search (separate files, separate folder)
 
 The cls stage never touches the seg sweep outputs and never (re-)trains the seg
@@ -169,6 +171,33 @@ python -u -m monai_preproc.sweep_cls --seg_config unet_b1_768 --folds 0 1
 
 Extend/override the cls grid with `--cls_grid my_cls_grid.json`
 (`{"my_cls": {"cls_backbone": "efficientnet-b2", ...}}`).
+
+## On-device (Android) export
+
+Export one swept fold checkpoint to TorchScript Lite for PyTorch Mobile on Android —
+CPU-only, no GPU needed. Seg stage (`--stage seg`, default) and cls stage
+(`--stage cls`) both work; the sidecar `.json` next to the checkpoint picks the
+architecture and input size:
+
+```bash
+# seg: unet_b1_768 fold 0  ->  .ptl taking [1,3,768,768] (pad-to-square -> resize ->
+# ImageNet normalize, exactly seg_val_transforms), returning [1,1,768,768] logits
+python -u -m monai_preproc.export_mobile --stage seg \
+  --checkpoint results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth \
+  --out       results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.ptl \
+  --fold 0 --parity 8
+
+# cls: cls_b0_256 fold 0  ->  .ptl taking [1,3,256,256] (seg crop -> resize -> CLAHE ->
+# ImageNet normalize, exactly cls_val_transforms), returning [1,1] logits (sigmoid = prob)
+python -u -m monai_preproc.export_mobile --stage cls \
+  --checkpoint results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth \
+  --out       results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.ptl \
+  --fold 0 --parity 8
+```
+
+The parity check re-runs eager vs exported on val frames (seg) or val crops (cls) and
+prints max |logit diff| (must be ~0) plus mean IoU vs GT (seg) / PR-AUC (cls). Copy the
+`.ptl` files into the app's `assets/`.
 
 ## Tests
 

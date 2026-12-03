@@ -18,6 +18,7 @@ from monai_preproc.models import build_seg_model, save_checkpoint, load_seg_mode
 from monai_preproc.train import train_seg
 from monai_preproc.evaluate import evaluate_seg
 from monai_preproc.sweep import pareto_front, pareto_per_stage
+from monai_preproc.export_mobile import export_torchscript, parity_check
 from cropping.segmentation_pipeline import get_transforms as albu_get_transforms
 
 
@@ -448,3 +449,66 @@ def test_sweep_cls_end_to_end(tmp_path):
     assert (out_dir / "models" / "tiny_cls" / "cls" / "cls_fold_0.pth").exists()
     assert not (out_dir / "models" / "tiny" / "seg").exists()  # cls sweep never retrains seg
     assert list((out_dir / "crops" / "tiny").rglob("*.png"))  # crop folder kept under the cls out dir
+def test_export_torchscript_lite_roundtrip(tmp_path):
+    cfg = tiny_cfg()
+    model = build_seg_model(cfg)
+    ckpt = tmp_path / "seg_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    out = tmp_path / "seg_fold_0.ptl"
+    info = export_torchscript(ckpt, out, log=lambda *a: None)
+    assert out.exists() and info["img_size"] == 64 and info["params"] > 0
+    loaded = torch.jit.load(str(out))
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        assert torch.allclose(loaded(x), model.eval()(x), atol=1e-4)
+
+
+def test_export_parity_check_on_synthetic_val(tmp_path):
+    cfg = tiny_cfg()
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    model = build_seg_model(cfg)
+    ckpt = tmp_path / "seg_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    out = tmp_path / "seg_fold_0.ptl"
+    export_torchscript(ckpt, out, log=lambda *a: None)
+    res = parity_check(ckpt, out, 0, str(ann_csv), str(splits_csv), str(img_dir), n=2,
+                       log=lambda *a: None)
+    assert res["n"] == 2 and res["max_logit_diff"] < 1e-4
+
+
+def test_export_torchscript_lite_roundtrip_cls(tmp_path):
+    from monai_preproc.models import build_cls_model
+    cfg = tiny_cls_cfg()
+    model = build_cls_model(cfg, pretrained=False)
+    ckpt = tmp_path / "cls_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    out = tmp_path / "cls_fold_0.ptl"
+    info = export_torchscript(ckpt, out, stage="cls", log=lambda *a: None)
+    assert out.exists() and info["img_size"] == 64 and info["stage"] == "cls"
+    loaded = torch.jit.load(str(out))
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        assert torch.allclose(loaded(x), model.eval()(x), atol=1e-4)
+
+
+def test_export_parity_check_cls_on_synthetic_crops(tmp_path):
+    from monai_preproc.models import build_cls_model
+    cfg = tiny_cls_cfg()
+    crops = tmp_path / "crops"
+    rows = []
+    for i, lbl in enumerate([0, 1, 0, 1]):
+        name = f"c{i}.png"
+        d = crops / str(lbl)
+        d.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(d / name), random_frame(seed=40 + i))
+        rows.append({"filename": name, "video_id": f"v{i}", "label": lbl, "fold": 0, "split": "val"})
+    split_csv = tmp_path / "split_info.csv"
+    pd.DataFrame(rows).to_csv(split_csv, index=False)
+    model = build_cls_model(cfg, pretrained=False)
+    ckpt = tmp_path / "cls_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    out = tmp_path / "cls_fold_0.ptl"
+    export_torchscript(ckpt, out, stage="cls", log=lambda *a: None)
+    res = parity_check(ckpt, out, 0, None, None, None, n=4, stage="cls",
+                       crops_dir=str(crops), info_split_csv=str(split_csv), log=lambda *a: None)
+    assert res["n"] == 4 and res["max_logit_diff"] < 1e-4

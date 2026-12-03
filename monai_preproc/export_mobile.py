@@ -1,0 +1,174 @@
+"""Export a swept checkpoint (seg OR cls stage) to TorchScript Lite (.ptl) for
+on-device inference (Android PyTorch Mobile), with an eager-vs-exported parity check.
+
+The config sidecar next to the checkpoint fully defines the architecture and the
+input size, for both stages:
+  seg: unet_b1_768 = FlexibleUNet + ImageNet-pretrained efficientnet-b1 @ 768x768,
+       input [1,3,768,768] (pad-to-square, resize, ImageNet normalize -- exactly
+       transforms.seg_val_transforms), output [1,1,768,768] logits.
+  cls: cls_b0_256 = torchvision EfficientNet-B0 with a 1-logit head @ 256x256,
+       input [1,3,256,256] (seg crop -> resize -> CLAHE -> ImageNet normalize --
+       exactly transforms.cls_val_transforms), output [1,1] logits (sigmoid = prob).
+
+Sigmoid/thresholding and the largest-CC + ellipse/square-crop post-processing stay
+in OpenCV on the device. CPU-only: no GPU needed for the export.
+
+    # seg fold-0 checkpoint of the full 5-fold sweep:
+    python -u -m monai_preproc.export_mobile --stage seg \
+        --checkpoint results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth \
+        --out       results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.ptl \
+        --fold 0 --parity 8
+
+    # cls fold-0 checkpoint of the cls sweep:
+    python -u -m monai_preproc.export_mobile --stage cls \
+        --checkpoint results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth \
+        --out       results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.ptl \
+        --fold 0 --parity 8
+
+Run from the repo root in the job_new env. Copy the resulting .ptl into the
+Android app's assets/ folder.
+"""
+
+import argparse
+from pathlib import Path
+
+import numpy as np
+import torch
+
+from .data import MonaiFundusDataset, ClsDataset, build_cls_samples, load_seg_fold
+from .models import load_config_for, load_seg_model, load_cls_model
+from .transforms import seg_val_transforms, cls_val_transforms
+
+
+def _load_model(checkpoint, stage, device):
+    if stage == "seg":
+        return load_seg_model(checkpoint, device)
+    if stage == "cls":
+        return load_cls_model(checkpoint, device)
+    raise ValueError(f"unknown stage {stage!r} (choose 'seg' or 'cls')")
+
+
+def _stage_img_size(cfg, stage, img_size=None):
+    if img_size is not None:
+        return int(img_size)
+    return int(cfg.seg_img_size if stage == "seg" else cfg.cls_img_size)
+
+
+def _stage_arch(cfg, stage):
+    if stage == "seg":
+        return f"{cfg.seg_arch}/{cfg.seg_backbone}"
+    return f"{cfg.cls_arch}/{cfg.cls_backbone}"
+
+
+def export_torchscript(checkpoint, out_path, stage="seg", img_size=None, device="cpu", log=print):
+    """Trace <checkpoint> (stage seg|cls) at a fixed [1, 3, S, S] input and save it
+    as a lite-interpreter .ptl. Returns {"params", "img_size", "arch", "bytes"}."""
+    device = torch.device(device)
+    cfg = load_config_for(Path(checkpoint))
+    s = _stage_img_size(cfg, stage, img_size)
+    model = _load_model(checkpoint, stage, device)
+    model.eval()
+    example = torch.zeros(1, 3, s, s, device=device)
+    with torch.no_grad():
+        traced = torch.jit.trace(model, example)
+    traced = torch.jit.optimize_for_inference(traced)
+    out_path = Path(out_path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    traced._save_for_lite_interpreter(str(out_path))
+    params = sum(p.numel() for p in model.parameters())
+    info = {"params": params, "img_size": s, "stage": stage,
+            "arch": _stage_arch(cfg, stage), "bytes": out_path.stat().st_size}
+    log(f"exported [{stage}] {checkpoint} -> {out_path} "
+        f"({info['arch']} @ {s}px, {params / 1e6:.2f}M params, "
+        f"{info['bytes'] / 1e6:.1f} MB fp32; int8/fp16 quantization can shrink this later)")
+    return info
+
+
+def parity_check(checkpoint, ptl_path, fold, ann_csv, splits_csv, img_dir, n=8,
+                 stage="seg", crops_dir=None, info_split_csv=None, device="cpu", log=print):
+    """Eager vs exported model on the first n val samples of <fold>.
+
+    seg: val frames of the cropping split CSV -> max |logit diff| (must be ~0) and
+         mean IoU of the 0.5-thresholded masks vs the ellipse GT (like evaluate.py).
+    cls: val crops of the informative-frame split CSV -> max |logit diff| and PR-AUC
+         of the sigmoid probs vs the frame labels (like evaluate_cls).
+    """
+    device = torch.device(device)
+    cfg = load_config_for(Path(checkpoint))
+    model = _load_model(checkpoint, stage, device)
+    loaded = torch.jit.load(str(ptl_path), map_location=device)
+    loaded.eval()
+    diffs = []
+    with torch.no_grad():
+        if stage == "seg":
+            _, val_df = load_seg_fold(ann_csv, splits_csv, fold)
+            ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size))
+            ious = []
+            for i in range(min(n, len(ds))):
+                item = ds[i]
+                x = item["image"].unsqueeze(0).to(device)
+                gt = item["mask"][0] > 0.5
+                a, b = model(x), loaded(x)
+                diffs.append(float((a - b).abs().max()))
+                pred = torch.sigmoid(b) > 0.5
+                inter = int((pred & gt).sum())
+                union = int((pred | gt).sum())
+                ious.append(inter / (union + 1e-7))
+            res = {"max_logit_diff": max(diffs), "mean_iou": float(np.mean(ious)), "n": len(diffs)}
+            log(f"parity [seg] on {res['n']} val frames of fold {fold}: "
+                f"max|logit diff|={res['max_logit_diff']:.3e}, mean IoU vs GT={res['mean_iou']:.4f}")
+        else:
+            samples = build_cls_samples(fold, "val", crops_dir, info_split_csv)
+            ds = ClsDataset(samples[:n], cls_val_transforms(cfg.cls_img_size))
+            probs, labels = [], []
+            for i in range(len(ds)):
+                x, y = ds[i]
+                x = x.unsqueeze(0).to(device)
+                a, b = model(x), loaded(x)
+                diffs.append(float((a - b).abs().max()))
+                probs.append(float(torch.sigmoid(b).view(-1)[0]))
+                labels.append(int(y))
+            from sklearn.metrics import average_precision_score
+            pr_auc = float(average_precision_score(labels, probs)) if len(set(labels)) > 1 else float("nan")
+            res = {"max_logit_diff": max(diffs), "pr_auc": pr_auc, "n": len(diffs)}
+            log(f"parity [cls] on {res['n']} val crops of fold {fold}: "
+                f"max|logit diff|={res['max_logit_diff']:.3e}, PR-AUC={res['pr_auc']:.4f}")
+    return res
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--stage", choices=["seg", "cls"], default="seg",
+                   help="which stage's checkpoint to export (default: seg)")
+    p.add_argument("--checkpoint", required=True,
+                   help="seg_fold_<i>.pth / cls_fold_<i>.pth; the config sidecar .json must sit next to it")
+    p.add_argument("--out", default=None,
+                   help="output .ptl (default: same name as the checkpoint, .ptl suffix)")
+    p.add_argument("--img_size", type=int, default=None,
+                   help="override the traced input size (default: sidecar seg_img_size / cls_img_size)")
+    p.add_argument("--fold", type=int, default=0, help="val fold used by the parity check")
+    p.add_argument("--parity", type=int, default=8,
+                   help="number of val samples for the parity check (0 disables it)")
+    # seg parity data:
+    p.add_argument("--ann_csv", default="cropping/annotations_cropping_2025.csv")
+    p.add_argument("--splits_csv", default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
+    p.add_argument("--img_dir", default="cropping/frames_to_annotate_larger")
+    # cls parity data:
+    p.add_argument("--crops_dir", default="results/monai_sweep_cls/crops/unet_b1_768",
+                   help="[stage cls] crops folder made by monai_preproc.crop_inf")
+    p.add_argument("--info_split_csv",
+                   default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv")
+    args = p.parse_args(argv)
+
+    ckpt = Path(args.checkpoint)
+    out = Path(args.out) if args.out else ckpt.with_suffix(".ptl")
+    export_torchscript(ckpt, out, stage=args.stage, img_size=args.img_size)
+    if args.parity:
+        parity_check(ckpt, out, args.fold, args.ann_csv, args.splits_csv, args.img_dir,
+                     n=args.parity, stage=args.stage, crops_dir=args.crops_dir,
+                     info_split_csv=args.info_split_csv)
+
+
+if __name__ == "__main__":
+    main()
