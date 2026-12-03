@@ -93,6 +93,10 @@ Android Studio:
 - Build errors: bottom **Build** tab — paste the message verbatim.
 - Runtime crashes: bottom **Logcat**, filter `package:com.example.drretina` — paste it.
 - `compileSdk = 35` unknown: install SDK 35 (SDK Manager) or set 34 in `app/build.gradle.kts`.
+- `Unresolved reference 'OpenCVLoader'/'Utils'/'COLOR_RGB2LAB'`: the `org.openpnp:opencv`
+  artifact is a 109 MB desktop jar WITHOUT the `org.opencv.android` classes. This project
+  uses `com.quickbirdstudios:opencv:4.5.3` (AAR: classes + native libs per ABI, incl. x86_64
+  emulators). After any dependency change: **Build → Clean Project**, then Sync, then Run.
 
 ## Notes / later improvements
 

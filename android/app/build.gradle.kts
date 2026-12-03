@@ -38,6 +38,7 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     // ONNX Runtime for Android (loads the .onnx models exported by monai_preproc.export_mobile)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
-    // OpenCV (single jar incl. native libs): resize / color conversion / connected components / CLAHE
-    implementation("org.openpnp:opencv:4.9.0-0")
+    // OpenCV Android AAR (classes + packaged native libs, works on emulators):
+    // resize / color conversion / connected components / CLAHE
+    implementation("com.quickbirdstudios:opencv:4.5.3")
 }
