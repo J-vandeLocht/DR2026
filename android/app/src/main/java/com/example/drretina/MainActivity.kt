@@ -1,0 +1,337 @@
+package com.example.drretina
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.TextView
+import androidx.activity.ComponentActivity
+import androidx.activity.result.contract.ActivityResultContracts
+import org.opencv.android.OpenCVLoader
+import org.opencv.android.Utils
+import org.opencv.core.Core
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.MatOfPoint
+import org.opencv.core.MatOfPoint2f
+import org.opencv.core.Point
+import org.opencv.core.Rect
+import org.opencv.core.Scalar
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
+import java.io.File
+import java.io.FileOutputStream
+import java.nio.FloatBuffer
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+/**
+ * On-device DR pre-processing pipeline (prototype, fold-0 checkpoints):
+ *
+ *   photo -> [seg: unet_b1_768 @ 768] -> largest-CC + ellipse-fit mask -> retina crop
+ *         -> [cls: cls_b0_256 @ 256 + CLAHE] -> informative-frame probability
+ *
+ * Mirrors the server pipeline exactly:
+ *   seg input : pad-to-square -> resize 768 -> RGB -> /255 -> ImageNet normalize
+ *               (monai_preproc/crop_inf.py seg_input_tensor / transforms.seg_val_transforms)
+ *   seg post  : sigmoid -> resize prob to square side -> unpad -> thr 0.5 -> largest CC
+ *               -> cv2.fitEllipse on the CC contour -> square crop around the mask bbox
+ *               (monai_preproc/crop_inf.py + eval_cc.fit_ellipse_on_cc +
+ *                informative_frames/crop_frames.crop_and_pad)
+ *   cls input : crop -> resize 256 -> CLAHE (LAB-L, clip 2.0, tile 8x8, black stays black)
+ *               -> /255 -> ImageNet normalize (transforms.cls_val_transforms)
+ *   cls output: sigmoid(logit) = probability that the frame is informative
+ *
+ * Models: seg_fold_0.onnx and cls_fold_0.onnx in assets/, exported on the server with
+ *   python -m monai_preproc.export_mobile --stage seg --backend onnx --checkpoint .../seg_fold_0.pth
+ *   python -m monai_preproc.export_mobile --stage cls --backend onnx --checkpoint .../cls_fold_0.pth
+ * Both take a fixed [1,3,S,S] float32 NCHW input named "input" and return "logits".
+ */
+class MainActivity : ComponentActivity() {
+
+    private lateinit var ortEnv: OrtEnvironment
+    private lateinit var segSession: OrtSession
+    private lateinit var clsSession: OrtSession
+
+    private lateinit var imgOriginal: ImageView
+    private lateinit var imgCrop: ImageView
+    private lateinit var txtResult: TextView
+
+    private val pickImage =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null) runPipeline(uri)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_main)
+        if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed")
+        ortEnv = OrtEnvironment.getEnvironment()
+        segSession = OrtSession(ortEnv, assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
+        clsSession = OrtSession(ortEnv, assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
+
+        imgOriginal = findViewById(R.id.imgOriginal)
+        imgCrop = findViewById(R.id.imgCrop)
+        txtResult = findViewById(R.id.txtResult)
+        findViewById<Button>(R.id.btnPick).setOnClickListener { pickImage.launch("image/*") }
+        txtResult.text = "Models loaded. Pick a fundus photo."
+    }
+
+    // ---------------------------------------------------------------- pipeline
+
+    private fun runPipeline(uri: Uri) {
+        post("Running seg + cls on CPU...")
+        Thread {
+            try {
+                val bitmap = BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
+                    ?: throw IllegalStateException("could not decode image")
+                val frame = bitmapToBgr(bitmap)
+
+                // ---- seg stage: pad to square, model at 768 ----
+                val t0 = System.currentTimeMillis()
+                val (sq, yOff, xOff, side) = padToSquare(frame)
+                val segLogits = runOnnx(segSession, bgrToOnnxTensor(sq, SEG_SIZE))
+                val prob = FloatArray(SEG_SIZE * SEG_SIZE) { i -> sigmoid(segLogits[i]) }
+
+                // map the prob mask back to the original frame (crop_inf.py)
+                val h = frame.rows()
+                val w = frame.cols()
+                val probMat = Mat(SEG_SIZE, SEG_SIZE, CvType.CV_32FC1)
+                probMat.put(0, 0, prob)
+                val full = Mat()
+                Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
+                val frameProb = full.submat(Rect(xOff, yOff, w, h))
+                val bin = Mat()
+                Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT) // 255 where prob > 0.5
+                val bin01 = Mat()
+                bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
+
+                // largest CC + ellipse fit = the mask used for the cls crops
+                val mask = fitEllipseOnCc(bin01)
+                val nz = MatOfPoint()
+                Core.findNonZero(mask, nz)
+                if (nz.empty()) {
+                    post("No retina found (empty mask).")
+                    return@Thread
+                }
+                var x1 = Int.MAX_VALUE; var x2 = 0; var y1 = Int.MAX_VALUE; var y2 = 0
+                for (p in nz.toArray()) {
+                    if (p.x < x1) x1 = p.x.toInt()
+                    if (p.x > x2) x2 = p.x.toInt()
+                    if (p.y < y1) y1 = p.y.toInt()
+                    if (p.y > y2) y2 = p.y.toInt()
+                }
+                val x2e = x2 + 1; val y2e = y2 + 1
+                val masked = Mat()
+                Core.bitwise_and(frame, frame, masked, mask)
+                val crop = cropAndPad(masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0, max(x2e - x1, y2e - y1))
+                val t1 = System.currentTimeMillis()
+
+                // ---- cls stage: crop -> 256 + CLAHE -> informative prob ----
+                val clsProb = clsProb(crop)
+                val t2 = System.currentTimeMillis()
+
+                val cropBitmap = bgrToBitmap(crop)
+                runOnUiThread {
+                    imgOriginal.setImageBitmap(bitmap)
+                    imgCrop.setImageBitmap(cropBitmap)
+                    txtResult.text = "seg ${t1 - t0} ms, cls ${t2 - t1} ms (CPU)\n" +
+                        "informative-frame prob = %.3f".format(clsProb)
+                }
+            } catch (e: Exception) {
+                post("Error: ${e.message}")
+            }
+        }.start()
+    }
+
+    // ---- seg/cls inference -------------------------------------------------
+
+    private fun runOnnx(session: OrtSession, input: OnnxTensor): FloatArray {
+        val name = session.inputNames.iterator().next()
+        val results = session.run(mapOf(name to input))
+        val value = results[0].value
+        results.close()
+        return flattenFloat(value)
+    }
+
+    private fun flattenFloat(v: Any?): FloatArray = when (v) {
+        is FloatArray -> v
+        is Float -> floatArrayOf(v)
+        is Array<*> -> v.flatMap { flattenFloat(it).toList() }.toFloatArray()
+        else -> throw IllegalStateException("unexpected tensor value: ${v?.javaClass}")
+    }
+
+    /** BGR mat -> resized to [size]x[size], RGB, /255, ImageNet-normalized, NCHW OnnxTensor. */
+    private fun bgrToOnnxTensor(bgr: Mat, size: Int): OnnxTensor {
+        val resized = Mat()
+        Imgproc.resize(bgr, resized, Size(size.toDouble(), size.toDouble()))
+        val rgb = Mat()
+        Imgproc.cvtColor(resized, rgb, Imgproc.COLOR_BGR2RGB)
+        return rgbToOnnxTensor(rgb)
+    }
+
+    /** RGB float pipeline: /255 -> (x-mean)/std -> NCHW. Mirrors seg_val/cls_val normalize. */
+    private fun rgbToOnnxTensor(rgb: Mat): OnnxTensor {
+        val f = Mat()
+        rgb.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0)
+        Core.subtract(f, Scalar(0.485, 0.456, 0.406), f)
+        Core.divide(f, Scalar(0.229, 0.224, 0.225), f)
+        val n = f.rows() * f.cols()
+        val hwc = FloatArray(n * 3)
+        f.get(0, 0, hwc)
+        val chw = FloatArray(n * 3) // HWC -> CHW
+        for (c in 0..2) for (i in 0 until n) chw[c * n + i] = hwc[i * 3 + c]
+        return OnnxTensor.createTensor(
+            ortEnv, FloatBuffer.wrap(chw),
+            longArrayOf(1, 3, f.rows().toLong(), f.cols().toLong())
+        )
+    }
+
+    /** cls_val_transforms: resize 256, CLAHE on LAB-L (clip 2.0, tile 8x8, black stays black),
+     *  ImageNet normalize; returns sigmoid(logit). */
+    private fun clsProb(cropBgr: Mat): Float {
+        val rgb = Mat()
+        Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
+        val resized = Mat()
+        Imgproc.resize(rgb, resized, Size(CLS_SIZE.toDouble(), CLS_SIZE.toDouble()))
+
+        val ch = ArrayList<Mat>()
+        Core.split(resized, ch)
+        val maxc = Mat()
+        Core.max(ch[0], ch[1], maxc)
+        Core.max(maxc, ch[2], maxc)
+        val valid = Mat()
+        Core.compare(maxc, Scalar(0.0), valid, Core.CMP_GT) // 255 where any channel > 0
+        val invalid = Mat()
+        Core.bitwise_not(valid, invalid)
+
+        val lab = Mat()
+        Imgproc.cvtColor(resized, lab, Imgproc.COLOR_RGB2LAB)
+        val labCh = ArrayList<Mat>()
+        Core.split(lab, labCh)
+        Imgproc.createCLAHE(2.0, Size(8.0, 8.0)).apply(labCh[0], labCh[0])
+        val merged = Mat()
+        Core.merge(labCh, merged)
+        val out = Mat()
+        Imgproc.cvtColor(merged, out, Imgproc.COLOR_LAB2RGB)
+        out.setTo(Scalar(0.0, 0.0, 0.0), invalid) // keep black pixels black (apply_clahe_cv2)
+
+        val logits = runOnnx(clsSession, rgbToOnnxTensor(out))
+        return sigmoid(logits[0])
+    }
+
+    // ---- post-processing (mirrors crop_inf.py / eval_cc.py / crop_frames.py) --
+
+    private data class Padded(val sq: Mat, val yOff: Int, val xOff: Int, val side: Int)
+
+    /** pad_to_square_info: black square canvas, frame centered. */
+    private fun padToSquare(bgr: Mat): Padded {
+        val h = bgr.rows(); val w = bgr.cols()
+        val side = max(h, w)
+        val sq = Mat.zeros(side, side, CvType.CV_8UC3)
+        val yOff = (side - h) / 2; val xOff = (side - w) / 2
+        bgr.copyTo(sq.submat(Rect(xOff, yOff, w, h)))
+        return Padded(sq, yOff, xOff, side)
+    }
+
+    /** largest_cc_mask: keep only the largest connected component (4-connectivity). */
+    private fun largestCc(bin01: Mat): Mat {
+        val labels = Mat(); val stats = Mat(); val centroids = Mat()
+        val n = Imgproc.connectedComponentsWithStats(bin01, labels, stats, centroids, 4, CvType.CV_32S)
+        if (n <= 1) return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+        var best = 1
+        for (i in 1 until n) {
+            if (stats.get(i, Imgproc.CC_STAT_AREA)[0] > stats.get(best, Imgproc.CC_STAT_AREA)[0]) best = i
+        }
+        val cc = Mat()
+        Core.compare(labels, Scalar(best.toDouble()), cc, Core.CMP_EQ)
+        cc.convertTo(cc, CvType.CV_8UC1, 1.0 / 255.0)
+        return cc
+    }
+
+    /** fit_ellipse_on_cc: rendered filled ellipse on the largest CC's contour (fallback: CC). */
+    private fun fitEllipseOnCc(bin01: Mat): Mat {
+        val cc = largestCc(bin01)
+        if (Core.countNonZero(cc) == 0) return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+        val contours = ArrayList<MatOfPoint>()
+        val hierarchy = Mat()
+        Imgproc.findContours(cc, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_NONE)
+        if (contours.isEmpty()) return cc
+        var contour = contours[0]
+        var bestArea = Imgproc.contourArea(contour)
+        for (c in contours) {
+            val a = Imgproc.contourArea(c)
+            if (a > bestArea) { bestArea = a; contour = c }
+        }
+        if (contour.total() < 5) return cc // cv2.fitEllipse needs >= 5 points
+        val ellipse = Imgproc.fitEllipse(MatOfPoint2f(*contour.toArray()))
+        val out = Mat.zeros(cc.size(), CvType.CV_8UC1)
+        val axes = Size(
+            max(1, (ellipse.size.width / 2).roundToInt()).toDouble(),
+            max(1, (ellipse.size.height / 2).roundToInt()).toDouble()
+        )
+        Imgproc.ellipse(
+            out,
+            Point(ellipse.center.x.roundToInt().toDouble(), ellipse.center.y.roundToInt().toDouble()),
+            axes, ellipse.angle, 0.0, 360.0, Scalar(1.0), -1
+        )
+        return out
+    }
+
+    /** crop_and_pad: square crop of [size] around (cx, cy), black padding outside the frame. */
+    private fun cropAndPad(src: Mat, cx: Double, cy: Double, size: Int): Mat {
+        val h = src.rows(); val w = src.cols()
+        val half = size / 2
+        val x1 = (cx - half).toInt(); val y1 = (cy - half).toInt()
+        val x2 = x1 + size; val y2 = y1 + size
+        val canvas = Mat.zeros(size, size, src.type())
+        val sx1 = max(0, x1); val sy1 = max(0, y1)
+        val sx2 = minOf(w, x2); val sy2 = minOf(h, y2)
+        if (sx2 > sx1 && sy2 > sy1) {
+            src.submat(Rect(sx1, sy1, sx2 - sx1, sy2 - sy1))
+                .copyTo(canvas.submat(Rect(sx1 - x1, sy1 - y1, sx2 - sx1, sy2 - sy1)))
+        }
+        return canvas
+    }
+
+    // ---- small helpers -------------------------------------------------------
+
+    private fun bitmapToBgr(b: Bitmap): Mat {
+        val rgba = Mat()
+        Utils.bitmapToMat(b, rgba)
+        val bgr = Mat()
+        Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+        return bgr
+    }
+
+    private fun bgrToBitmap(m: Mat): Bitmap {
+        val rgba = Mat()
+        Imgproc.cvtColor(m, rgba, Imgproc.COLOR_BGR2RGBA)
+        val b = Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(rgba, b)
+        return b
+    }
+
+    private fun assetFilePath(name: String): String {
+        val f = File(filesDir, name)
+        if (!f.exists()) {
+            assets.open(name).use { input -> FileOutputStream(f).use { out -> input.copyTo(out) } }
+        }
+        return f.absolutePath
+    }
+
+    private fun sigmoid(x: Float): Float = 1f / (1f + exp(-x))
+
+    private fun post(msg: String) = runOnUiThread { txtResult.text = msg }
+
+    companion object {
+        const val SEG_SIZE = 768 // unet_b1_768
+        const val CLS_SIZE = 256 // cls_b0_256
+    }
+}
