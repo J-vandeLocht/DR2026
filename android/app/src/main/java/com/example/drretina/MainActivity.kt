@@ -71,17 +71,22 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed")
-        ortEnv = OrtEnvironment.getEnvironment()
-        // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
-        segSession = ortEnv.createSession(assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
-        clsSession = ortEnv.createSession(assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
-
         imgOriginal = findViewById(R.id.imgOriginal)
         imgCrop = findViewById(R.id.imgCrop)
         txtResult = findViewById(R.id.txtResult)
         findViewById<Button>(R.id.btnPick).setOnClickListener { pickImage.launch("image/*") }
-        txtResult.text = "Models loaded. Pick a fundus photo."
+        try {
+            if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
+            ortEnv = OrtEnvironment.getEnvironment()
+            // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
+            segSession = ortEnv.createSession(assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
+            clsSession = ortEnv.createSession(assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
+            txtResult.text = "Models loaded. Pick a fundus photo."
+        } catch (e: Exception) {
+            // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
+            txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
+                "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
+        }
     }
 
     // ---------------------------------------------------------------- pipeline

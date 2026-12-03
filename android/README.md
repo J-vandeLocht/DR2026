@@ -108,10 +108,19 @@ directory from a freshly pulled clone (see Step 1).
 - Build errors: bottom **Build** tab — paste the message verbatim.
 - Runtime crashes: bottom **Logcat**, filter `package:com.example.drretina` — paste it.
 - `compileSdk = 35` unknown: install SDK 35 (SDK Manager) or set 34 in `app/build.gradle.kts`.
-- `Unresolved reference 'OpenCVLoader'/'Utils'/'COLOR_RGB2LAB'`: the `org.openpnp:opencv`
-  artifact is a 109 MB desktop jar WITHOUT the `org.opencv.android` classes. This project
-  uses `com.quickbirdstudios:opencv:4.5.3` (AAR: classes + native libs per ABI, incl. x86_64
-  emulators). After any dependency change: **Build → Clean Project**, then Sync, then Run.
+- `Unresolved reference 'OpenCVLoader'/'Utils'`: wrong OpenCV artifact. This project uses
+  the official **`org.opencv:opencv:4.14.0`** AAR (classes + native libs per ABI incl. x86_64
+  emulators). `org.openpnp:opencv` is a desktop jar without `org.opencv.android` classes.
+- `dlopen failed: cannot locate symbol "__lttf2"` (instant crash on API 34+ emulators): the
+  old `com.quickbirdstudios:opencv:4.5.3` AAR was built with an old NDK. Fixed by the
+  official `org.opencv:opencv` AAR. If the manifest merger complains that the AAR needs a
+  higher `minSdk`, raise `minSdk` in `app/build.gradle.kts` to the stated value.
+- Instant close on launch with no visible error: the cause is in **Logcat** (View → Tool
+  Windows → Logcat, filter `package:com.example.drretina`, look for `FATAL EXCEPTION` /
+  `Caused by:`). Since the latest commit, `onCreate` catches startup errors and shows them
+  on screen instead of crashing — so if models are missing from `app/src/main/assets/` or a
+  native lib fails, the app stays open and tells you why.
+- After any dependency change: **Build → Clean Project**, then Sync, then Run.
 
 ## Notes / later improvements
 

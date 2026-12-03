@@ -38,7 +38,9 @@ dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
     // ONNX Runtime for Android (loads the .onnx models exported by monai_preproc.export_mobile)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
-    // OpenCV Android AAR (classes + packaged native libs, works on emulators):
-    // resize / color conversion / connected components / CLAHE
-    implementation("com.quickbirdstudios:opencv:4.5.3")
+    // Official OpenCV Android AAR (classes + native libs per ABI incl. x86_64 emulators):
+    // resize / color conversion / connected components / CLAHE. 4.14.0 = latest 4.x on
+    // Maven Central; built with a recent NDK (the 4.5.3 quickbirdstudios AAR crashes on
+    // API 34+ emulators: "cannot locate symbol __lttf2").
+    implementation("org.opencv:opencv:4.14.0")
 }
