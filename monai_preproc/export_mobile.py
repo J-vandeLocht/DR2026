@@ -37,6 +37,7 @@ Android app's assets/ folder.
 """
 
 import argparse
+import inspect
 from pathlib import Path
 
 import numpy as np
@@ -131,9 +132,14 @@ def export_onnx(checkpoint, out_path, stage="seg", img_size=None, opset=17,
     example = torch.zeros(1, 3, s, s, device=device)
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    export_kwargs = dict(input_names=["input"], output_names=["logits"],
+                         opset_version=opset, dynamic_axes=None)
+    if "dynamo" in inspect.signature(torch.onnx.export).parameters:
+        # force the legacy exporter on torch>=2.5 (needs only the `onnx` package;
+        # the dynamo exporter would need `onnxscript` and a newer opset pipeline)
+        export_kwargs["dynamo"] = False
     with torch.no_grad():
-        torch.onnx.export(model, example, str(out_path), input_names=["input"],
-                          output_names=["logits"], opset_version=opset, dynamic_axes=None)
+        torch.onnx.export(model, example, str(out_path), **export_kwargs)
     params = sum(p.numel() for p in model.parameters())
     info = {"params": params, "img_size": s, "stage": stage, "backend": "onnx",
             "arch": _stage_arch(cfg, stage), "bytes": out_path.stat().st_size}
