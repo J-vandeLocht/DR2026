@@ -69,6 +69,21 @@ Android Studio:
    `app/build.gradle.kts`.
 4. **File → Sync Project with Gradle Files** (or the banner's Sync Now). Wait until idle.
 
+**Sanity check before opening** — the opened folder must contain all of these (if
+`settings.gradle.kts` is missing, Gradle treats the folder as a single module and fails with
+`processDebugMainManifest ... src\main\AndroidManifest.xml doesn't exist` at the ROOT):
+```
+android/settings.gradle.kts
+android/build.gradle.kts
+android/gradle.properties
+android/gradle/libs.versions.toml
+android/app/build.gradle.kts
+android/app/src/main/AndroidManifest.xml
+android/app/src/main/java/com/example/drretina/MainActivity.kt
+```
+If any are missing, your copy is stale — wipe the folder and re-copy the whole `android/`
+directory from a freshly pulled clone (see Step 1).
+
 ## Step 2 — run on your phone
 
 1. Phone: Settings → About phone → tap **Build number** 7× → **Developer options** →
