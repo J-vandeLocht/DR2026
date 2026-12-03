@@ -59,25 +59,42 @@ ls -lh ~/Downloads/*.onnx   # expect ~31 MB and ~16 MB
    - Minimum SDK: open the dropdown and pick **"API 24: Android 7.0 (Nougat)"**
    - Build configuration language: **Kotlin DSL (build.gradle.kts)** [default]
    → **Finish**. First build downloads Gradle/AGP (several minutes) — watch the bottom bar.
-5. **Replace the generated files** with ours. Easiest from a terminal on your computer
-   (set SRC to where you cloned the repo, DST to the project folder from step 4):
-   ```bash
-   SRC=~/DR2026/android
-   DST=~/AndroidStudioProjects/DrRetina
-   cp $SRC/app/build.gradle.kts                          $DST/app/build.gradle.kts
-   cp $SRC/app/src/main/AndroidManifest.xml              $DST/app/src/main/AndroidManifest.xml
-   cp $SRC/app/src/main/res/values/themes.xml            $DST/app/src/main/res/values/themes.xml
-   rm -f $DST/app/src/main/res/values-night/themes.xml   # if present (references a lib we don't use)
-   mkdir -p $DST/app/src/main/java/com/example/drretina
-   cp $SRC/app/src/main/java/com/example/drretina/MainActivity.kt $DST/app/src/main/java/com/example/drretina/MainActivity.kt
-   cp $SRC/app/src/main/res/layout/activity_main.xml     $DST/app/src/main/res/layout/activity_main.xml
+5. **Replace the generated files** with ours. On Windows use PowerShell commands like this
+   (run in Android Studio's bottom **Terminal** tab, or any PowerShell window; adjust paths):
+   ```powershell
+   $SRC = "$HOME\DR2026\android"
+   $DST = "$HOME\AndroidStudioProjects\DrRetina"
+   Copy-Item "$SRC\app\build.gradle.kts"                          "$DST\app\build.gradle.kts" -Force
+   Copy-Item "$SRC\app\src\main\AndroidManifest.xml"              "$DST\app\src\main\AndroidManifest.xml" -Force
+   Copy-Item "$SRC\app\src\main\res\values\themes.xml"            "$DST\app\src\main\res\values\themes.xml" -Force
+   Remove-Item "$DST\app\src\main\res\values-night\themes.xml" -ErrorAction SilentlyContinue
+   Copy-Item "$SRC\app\src\main\java\com\example\drretina\MainActivity.kt" "$DST\app\src\main\java\com\example\drretina\MainActivity.kt" -Force
+   Copy-Item "$SRC\app\src\main\res\layout\activity_main.xml"     "$DST\app\src\main\res\layout\activity_main.xml" -Force
    ```
-   (In Android Studio's own Terminal at the bottom you can run the same commands.)
+   (Linux/macOS: the same with `cp` as in the earlier version of this README.)
+
+   **Important**: `app/build.gradle.kts` must use the template's own plugin style
+   (`alias(libs.plugins.android.application)` / `alias(libs.plugins.kotlin.android)`) —
+   our file in `android/` does. If you ever see
+   `Cannot add extension with name 'kotlin'`, the plugins block was mixed/duplicated:
+   open `app/build.gradle.kts`, make sure the `plugins { }` block contains each plugin
+   exactly once, and keep the root `build.gradle.kts` untouched.
+
+   **Bulletproof alternative** if replacing `build.gradle.kts` keeps failing: leave the
+   generated one as-is and only edit it in the Android Studio editor — inside its
+   existing `dependencies { }` block add:
+   ```kotlin
+   implementation("androidx.activity:activity-ktx:1.9.3")
+   implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
+   implementation("org.openpnp:opencv:4.9.0-0")
+   ```
+   and make sure `defaultConfig` has `minSdk = 24` (recent templates already do).
 6. **Copy the models into the app assets**:
-   ```bash
-   mkdir -p $DST/app/src/main/assets
-   cp ~/Downloads/seg_fold_0.onnx ~/Downloads/cls_fold_0.onnx $DST/app/src/main/assets/
+   ```powershell
+   New-Item -ItemType Directory -Force "$DST\app\src\main\assets"
+   Copy-Item "$HOME\Downloads\seg_fold_0.onnx", "$HOME\Downloads\cls_fold_0.onnx" "$DST\app\src\main\assets\" -Force
    ```
+   (bash: `mkdir -p $DST/app/src/main/assets && cp ~/Downloads/*.onnx $DST/app/src/main/assets/`)
    In the Project panel (left) you should now see `app/src/main/assets/seg_fold_0.onnx` and
    `cls_fold_0.onnx`.
 7. **Sync**: a banner says "Gradle files have changed since last project sync" → click

@@ -1,6 +1,10 @@
+// NOTE: use the same plugin declaration style as the generated project
+// (alias(libs.plugins.*) from gradle/libs.versions.toml). Mixing it with
+// kotlin("android") / id("...") string forms can double-apply the Kotlin
+// plugin -> "Cannot add extension with name 'kotlin'".
 plugins {
-    id("com.android.application")
-    kotlin("android")
+    alias(libs.plugins.android.application)
+    alias(libs.plugins.kotlin.android)
 }
 
 android {
