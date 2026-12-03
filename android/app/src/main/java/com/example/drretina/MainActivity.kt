@@ -73,8 +73,9 @@ class MainActivity : ComponentActivity() {
         setContentView(R.layout.activity_main)
         if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed")
         ortEnv = OrtEnvironment.getEnvironment()
-        segSession = OrtSession(ortEnv, assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
-        clsSession = OrtSession(ortEnv, assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
+        // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
+        segSession = ortEnv.createSession(assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
+        clsSession = ortEnv.createSession(assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
 
         imgOriginal = findViewById(R.id.imgOriginal)
         imgCrop = findViewById(R.id.imgCrop)
