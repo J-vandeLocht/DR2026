@@ -197,7 +197,14 @@ python -u -m monai_preproc.export_mobile --stage cls \
 
 The parity check re-runs eager vs exported on val frames (seg) or val crops (cls) and
 prints max |logit diff| (must be ~0) plus mean IoU vs GT (seg) / PR-AUC (cls). Copy the
-`.ptl` files into the app's `assets/`.
+model files into the app's `assets/`.
+
+Two backends: `--backend torchscript` (default, `.ptl` for PyTorch Mobile) and
+`--backend onnx` (`.onnx` for ONNX Runtime Mobile — handy for NNAPI/GPU delegates and
+quantization). If tracing the seg model segfaults on CPU (`optimize_for_inference` can
+do that with MONAI FlexibleUNet on some torch builds), retry with `--no-optimize`, then
+`--device cuda`, then `--backend onnx`. The `TracerWarning` from MONAI's shape check
+during tracing is expected and harmless — the input size is fixed on purpose.
 
 ## Tests
 

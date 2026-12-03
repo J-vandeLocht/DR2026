@@ -7,6 +7,7 @@ without the cluster, GPU or the real Paxos data.
 import json
 from pathlib import Path
 
+import pytest
 import cv2
 import numpy as np
 import pandas as pd
@@ -18,7 +19,7 @@ from monai_preproc.models import build_seg_model, save_checkpoint, load_seg_mode
 from monai_preproc.train import train_seg
 from monai_preproc.evaluate import evaluate_seg
 from monai_preproc.sweep import pareto_front, pareto_per_stage
-from monai_preproc.export_mobile import export_torchscript, parity_check
+from monai_preproc.export_mobile import export_torchscript, export_onnx, parity_check
 from cropping.segmentation_pipeline import get_transforms as albu_get_transforms
 
 
@@ -512,3 +513,21 @@ def test_export_parity_check_cls_on_synthetic_crops(tmp_path):
     res = parity_check(ckpt, out, 0, None, None, None, n=4, stage="cls",
                        crops_dir=str(crops), info_split_csv=str(split_csv), log=lambda *a: None)
     assert res["n"] == 4 and res["max_logit_diff"] < 1e-4
+
+
+def test_export_onnx_roundtrip(tmp_path):
+    pytest.importorskip("onnxruntime")
+    import onnxruntime  # noqa: F401
+    cfg = tiny_cfg()
+    model = build_seg_model(cfg)
+    ckpt = tmp_path / "seg_fold_0.pth"
+    save_checkpoint(model, cfg, ckpt)
+    out = tmp_path / "seg_fold_0.onnx"
+    info = export_onnx(ckpt, out, log=lambda *a: None)
+    assert out.exists() and info["backend"] == "onnx" and info["img_size"] == 64
+    x = torch.randn(1, 3, 64, 64)
+    with torch.no_grad():
+        ref = model.eval()(x)
+    sess = onnxruntime.InferenceSession(str(out), providers=["CPUExecutionProvider"])
+    got = torch.from_numpy(sess.run(None, {"input": x.numpy()})[0])
+    assert torch.allclose(got, ref, atol=1e-4)
