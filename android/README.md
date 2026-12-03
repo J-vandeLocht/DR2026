@@ -29,25 +29,75 @@ python -u -m monai_preproc.export_mobile --stage cls --backend onnx \
 This writes `seg_fold_0.onnx` (~39 MB) and `cls_fold_0.onnx` (~21 MB) next to the
 checkpoints. The parity lines must show `max|logit diff|` ≈ 0.
 
-## Step 1 — create the project in Android Studio
+## Step 0b — get the files onto your computer (run in a terminal ON YOUR COMPUTER, not the server)
 
-1. Install Android Studio (https://developer.android.com/studio), open it.
-2. **New Project** → template **"Empty Views Activity"** (NOT Compose) →
-   Name `DrRetina`, Package name `com.example.drretina`, Minimum SDK **API 24**, language Kotlin → Finish.
-3. Replace these 4 generated files with the ones from `android/` in this repo:
-   - `app/build.gradle.kts` ← `android/app/build.gradle.kts`
-   - `app/src/main/AndroidManifest.xml` ← `android/app/src/main/AndroidManifest.xml`
-   - `app/src/main/java/com/example/drretina/MainActivity.kt` ← same path under `android/`
-   - `app/src/main/res/layout/activity_main.xml` ← `android/app/src/main/res/layout/activity_main.xml`
-   (keep the generated `settings.gradle.kts`, root `build.gradle.kts`, gradle wrapper, `res/values/themes.xml` etc. — they already include `mavenCentral()`)
-4. Create `app/src/main/assets/` and copy the two model files into it:
+```bash
+# 1) the app skeleton from git (skip if you already have a clone of the repo):
+cd ~
+git clone https://github.com/J-vandeLocht/DR2026.git
+cd DR2026 && git checkout vibe/android-export-1ebe19 && git pull
+
+# 2) the two exported models from the server:
+mkdir -p ~/Downloads
+scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx ~/Downloads/
+scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx ~/Downloads/
+ls -lh ~/Downloads/*.onnx   # expect ~31 MB and ~16 MB
+```
+
+## Step 1 — create the project in Android Studio (first-time walkthrough)
+
+1. **Install**: download Android Studio from https://developer.android.com/studio, run the
+   installer, keep all defaults ("Standard" setup). On first launch choose
+   **"Do not import settings"**; it then downloads the Android SDK — wait for that to finish.
+2. On the welcome screen click **"New Project"** (or File → New → New Project).
+3. In the template gallery (left column) pick **"Empty Views Activity"** (NOT "Empty Compose
+   Activity") → **Next**.
+4. "Configure your project" dialog:
+   - Name: `DrRetina`
+   - Package name: `com.example.drretina`
+   - Save location: e.g. `~/AndroidStudioProjects/DrRetina` (remember it)
+   - Minimum SDK: open the dropdown and pick **"API 24: Android 7.0 (Nougat)"**
+   - Build configuration language: **Kotlin DSL (build.gradle.kts)** [default]
+   → **Finish**. First build downloads Gradle/AGP (several minutes) — watch the bottom bar.
+5. **Replace the generated files** with ours. Easiest from a terminal on your computer
+   (set SRC to where you cloned the repo, DST to the project folder from step 4):
    ```bash
-   mkdir -p app/src/main/assets
-   cp ~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx app/src/main/assets/
-   cp ~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx app/src/main/assets/
+   SRC=~/DR2026/android
+   DST=~/AndroidStudioProjects/DrRetina
+   cp $SRC/app/build.gradle.kts                          $DST/app/build.gradle.kts
+   cp $SRC/app/src/main/AndroidManifest.xml              $DST/app/src/main/AndroidManifest.xml
+   cp $SRC/app/src/main/res/values/themes.xml            $DST/app/src/main/res/values/themes.xml
+   rm -f $DST/app/src/main/res/values-night/themes.xml   # if present (references a lib we don't use)
+   mkdir -p $DST/app/src/main/java/com/example/drretina
+   cp $SRC/app/src/main/java/com/example/drretina/MainActivity.kt $DST/app/src/main/java/com/example/drretina/MainActivity.kt
+   cp $SRC/app/src/main/res/layout/activity_main.xml     $DST/app/src/main/res/layout/activity_main.xml
    ```
-5. **Sync Project with Gradle Files** (elephant icon / banner), then **Run** on your
-   phone (enable Developer options → USB debugging) or an emulator.
+   (In Android Studio's own Terminal at the bottom you can run the same commands.)
+6. **Copy the models into the app assets**:
+   ```bash
+   mkdir -p $DST/app/src/main/assets
+   cp ~/Downloads/seg_fold_0.onnx ~/Downloads/cls_fold_0.onnx $DST/app/src/main/assets/
+   ```
+   In the Project panel (left) you should now see `app/src/main/assets/seg_fold_0.onnx` and
+   `cls_fold_0.onnx`.
+7. **Sync**: a banner says "Gradle files have changed since last project sync" → click
+   **Sync Now** (or File → Sync Project with Gradle Files). Wait until the bottom status bar
+   is idle. If it complains about `compileSdk = 35`, let it install that SDK (SDK Manager) or
+   lower `compileSdk`/`targetSdk` to 34 in `app/build.gradle.kts`.
+8. **Run on your phone**:
+   - Phone: Settings → About phone → tap **Build number** 7× → back → **Developer options** →
+     **USB debugging ON** → connect USB cable → tap **OK** on the "Allow USB debugging" popup.
+   - In Android Studio's top toolbar, the device dropdown (next to the green ▶) should list your
+     phone. Select it, click **▶ Run** (or Shift+F10). First run installs the app (~50 MB, the
+     two models) and launches it.
+   - No phone handy? Use an emulator: right sidebar → **Device Manager** → **Create Device** →
+     Pixel 7, system image API 34 → download → ▶ runs on the emulator (slower).
+9. **Use it**: tap **"Pick fundus photo"** → the system file picker opens → pick a fundus image.
+   To get a test image onto the phone: `adb push some_frame.png /sdcard/Pictures/`
+   (e.g. from `cropping/frames_to_annotate_larger/` on the server, scp'd over).
+10. **If something fails**: build errors appear in the bottom **Build** tab — copy them verbatim.
+    Runtime crashes appear in **Logcat** (bottom); set the filter to `package:com.example.drretina`.
+    Paste either here and I'll fix it.
 
 ## Step 2 — use it
 

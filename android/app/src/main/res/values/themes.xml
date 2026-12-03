@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Intentionally empty: the app manifest uses the platform theme
+     @android:style/Theme.Material.Light.NoActionBar, so the generated
+     Theme.Material3-based themes.xml (which needs the material library,
+     not in our dependencies) is replaced by this file. Also delete
+     app/src/main/res/values-night/themes.xml if it exists. -->
+<resources>
+</resources>
