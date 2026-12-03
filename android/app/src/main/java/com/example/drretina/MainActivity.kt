@@ -213,14 +213,16 @@ class MainActivity : ComponentActivity() {
         Core.bitwise_not(valid, invalid)
 
         val lab = Mat()
-        Imgproc.cvtColor(resized, lab, Imgproc.COLOR_RGB2LAB)
+        // OpenCV 4.x Java bindings use COLOR_RGB2Lab / COLOR_Lab2RGB (values 45 / 57);
+        // the old ALL-CAPS names only exist in the Python bindings
+        Imgproc.cvtColor(resized, lab, Imgproc.COLOR_RGB2Lab)
         val labCh = ArrayList<Mat>()
         Core.split(lab, labCh)
         Imgproc.createCLAHE(2.0, Size(8.0, 8.0)).apply(labCh[0], labCh[0])
         val merged = Mat()
         Core.merge(labCh, merged)
         val out = Mat()
-        Imgproc.cvtColor(merged, out, Imgproc.COLOR_LAB2RGB)
+        Imgproc.cvtColor(merged, out, Imgproc.COLOR_Lab2RGB)
         out.setTo(Scalar(0.0, 0.0, 0.0), invalid) // keep black pixels black (apply_clahe_cv2)
 
         val logits = runOnnx(clsSession, rgbToOnnxTensor(out))
