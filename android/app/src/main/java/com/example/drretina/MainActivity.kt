@@ -483,7 +483,8 @@ class MainActivity : AppCompatActivity() {
                     if (tick < nFrames) handler.postDelayed(this, (1000L / fps).toLong())
                     else {
                         setBusy(false)
-                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+                        // inside this anonymous Runnable, `this` is the Runnable -> qualify the Activity
+                        txtResult.setTextColor(ContextCompat.getColor(this@MainActivity, R.color.teal_700))
                         txtResult.setText(R.string.ready)
                     }
                 }
