@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- No CAMERA permission needed: the photo is picked from the gallery
+    <!-- No CAMERA permission needed: media is picked from the gallery
          (ActivityResultContracts.GetContent). -->
 
     <application
@@ -19,6 +19,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity
+            android:name=".FrameActivity"
+            android:exported="false" />
+        <activity
+            android:name=".VideoActivity"
+            android:exported="false" />
     </application>
 
 </manifest>
