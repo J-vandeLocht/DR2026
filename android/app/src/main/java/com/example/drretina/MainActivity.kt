@@ -66,6 +66,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPick: Button
     private lateinit var progress: ProgressBar
     private lateinit var txtResult: TextView
+    private lateinit var txtTimings: TextView
     private lateinit var imgOriginal: ImageView
     private lateinit var imgOverlay: ImageView
     private lateinit var imgCrop: ImageView
@@ -83,6 +84,7 @@ class MainActivity : AppCompatActivity() {
         btnPick = findViewById(R.id.btnPick)
         progress = findViewById(R.id.progressRunning)
         txtResult = findViewById(R.id.txtResult)
+        txtTimings = findViewById(R.id.txtTimings)
         imgOriginal = findViewById(R.id.imgOriginal)
         imgOverlay = findViewById(R.id.imgOverlay)
         imgCrop = findViewById(R.id.imgCrop)
@@ -105,39 +107,60 @@ class MainActivity : AppCompatActivity() {
 
     // ---------------------------------------------------------------- pipeline
 
+    /** Measures block() and appends (label, ms) to timings. */
+    private fun <T> timed(label: String, timings: MutableList<Pair<String, Long>>, block: () -> T): T {
+        val t0 = System.nanoTime()
+        val r = block()
+        timings.add(label to (System.nanoTime() - t0) / 1_000_000)
+        return r
+    }
+
     private fun runPipeline(uri: Uri) {
         runOnUiThread {
             setBusy(true)
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
             txtResult.setText(R.string.running)
+            txtTimings.text = ""
         }
         Thread {
+            val timings = mutableListOf<Pair<String, Long>>()
+            val wall0 = System.nanoTime()
             try {
-                val bitmap = BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
-                    ?: throw IllegalStateException("could not decode image")
-                val frame = bitmapToBgr(bitmap)
+                val bitmap = timed("decode image", timings) {
+                    BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
+                        ?: throw IllegalStateException("could not decode image")
+                }
+                val frame = timed("bitmap->BGR Mat", timings) { bitmapToBgr(bitmap) }
 
                 // ---- seg stage: pad to square, model at 768 ----
-                val t0 = System.currentTimeMillis()
-                val (sq, yOff, xOff, side) = padToSquare(frame)
-                val segLogits = runOnnx(segSession, bgrToOnnxTensor(sq, SEG_SIZE))
+                val (sq, yOff, xOff, side) = timed("pad-to-square", timings) { padToSquare(frame) }
+                val segInput = timed("seg prep (resize 768 + normalize + CHW)", timings) {
+                    bgrToOnnxTensor(sq, SEG_SIZE)
+                }
+                val segLogits = timed("seg ONNX run @768 (CPU)", timings) { runOnnx(segSession, segInput) }
                 val prob = FloatArray(SEG_SIZE * SEG_SIZE) { i -> sigmoid(segLogits[i]) }
 
                 // map the prob mask back to the original frame (crop_inf.py)
                 val h = frame.rows()
                 val w = frame.cols()
-                val probMat = Mat(SEG_SIZE, SEG_SIZE, CvType.CV_32FC1)
-                probMat.put(0, 0, prob)
-                val full = Mat()
-                Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
-                val frameProb = full.submat(Rect(xOff, yOff, w, h))
-                val bin = Mat()
-                Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT) // 255 where prob > 0.5
-                val bin01 = Mat()
-                bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
+                val full = timed("prob resize to frame", timings) {
+                    val probMat = Mat(SEG_SIZE, SEG_SIZE, CvType.CV_32FC1)
+                    probMat.put(0, 0, prob)
+                    val f = Mat()
+                    Imgproc.resize(probMat, f, Size(side.toDouble(), side.toDouble()))
+                    f
+                }
+                val bin01 = timed("thr 0.5", timings) {
+                    val frameProb = full.submat(Rect(xOff, yOff, w, h))
+                    val bin = Mat()
+                    Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT) // 255 where prob > 0.5
+                    val b = Mat()
+                    bin.convertTo(b, CvType.CV_8UC1, 1.0 / 255.0)
+                    b
+                }
 
                 // largest CC + ellipse fit = the mask used for the cls crops
-                val mask = fitEllipseOnCc(bin01)
+                val mask = timed("largest CC + fitEllipse", timings) { fitEllipseOnCc(bin01) }
                 val nz = MatOfPoint()
                 Core.findNonZero(mask, nz)
                 if (nz.empty()) {
@@ -156,27 +179,34 @@ class MainActivity : AppCompatActivity() {
                     if (p.y > y2) y2 = p.y.toInt()
                 }
                 val x2e = x2 + 1; val y2e = y2 + 1
-                val masked = Mat()
-                Core.bitwise_and(frame, frame, masked, mask)
-                val crop = cropAndPad(masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0, max(x2e - x1, y2e - y1))
-                val t1 = System.currentTimeMillis()
+                val crop = timed("mask+crop", timings) {
+                    val masked = Mat()
+                    Core.bitwise_and(frame, frame, masked, mask)
+                    cropAndPad(masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0, max(x2e - x1, y2e - y1))
+                }
 
                 // ---- cls stage: crop -> 256 + CLAHE -> informative prob ----
-                val clsProb = clsProb(crop)
-                val t2 = System.currentTimeMillis()
+                val clsInput = timed("cls prep (resize 256 + CLAHE + normalize)", timings) {
+                    clsPrepTensor(crop)
+                }
+                val clsLogits = timed("cls ONNX run @256 (CPU)", timings) { runOnnx(clsSession, clsInput) }
+                val clsProb = sigmoid(clsLogits[0])
 
-                val cropBitmap = bgrToBitmap(crop)
-                val overlayBitmap = maskOverlay(bitmap, mask)
+                val outBitmaps = timed("output bitmaps (crop + overlay)", timings) {
+                    Pair(bgrToBitmap(crop), maskOverlay(bitmap, mask))
+                }
+                val wallMs = (System.nanoTime() - wall0) / 1_000_000
                 runOnUiThread {
                     setBusy(false)
                     imgOriginal.setImageBitmap(bitmap)
-                    imgOverlay.setImageBitmap(overlayBitmap)
-                    imgCrop.setImageBitmap(cropBitmap)
-                    txtResult.text = "seg ${t1 - t0} ms · cls ${t2 - t1} ms (CPU)\n" +
-                        "Informative frame: %.1f %%".format(clsProb * 100)
+                    imgOverlay.setImageBitmap(outBitmaps.second)
+                    imgCrop.setImageBitmap(outBitmaps.first)
+                    txtResult.text = "Informative frame: %.1f %%".format(clsProb * 100)
                     txtResult.setTextColor(
                         ContextCompat.getColor(this, if (clsProb >= 0.5) R.color.good else R.color.bad)
                     )
+                    txtTimings.text = timings.joinToString("\n") { "${it.first}:  ${it.second} ms" } +
+                        "\ntotal:  $wallMs ms"
                 }
             } catch (e: Exception) {
                 runOnUiThread {
@@ -263,9 +293,9 @@ class MainActivity : AppCompatActivity() {
         )
     }
 
-    /** cls_val_transforms: resize 256, CLAHE on LAB-L (clip 2.0, tile 8x8, black stays black),
-     *  ImageNet normalize; returns sigmoid(logit). */
-    private fun clsProb(cropBgr: Mat): Float {
+    /** cls_val_transforms preprocessing: resize 256, CLAHE on LAB-L (clip 2.0, tile 8x8,
+     *  black stays black), ImageNet normalize -> NCHW OnnxTensor. Caller runs the model. */
+    private fun clsPrepTensor(cropBgr: Mat): OnnxTensor {
         val rgb = Mat()
         Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
         val resized = Mat()
@@ -294,8 +324,7 @@ class MainActivity : AppCompatActivity() {
         Imgproc.cvtColor(merged, out, Imgproc.COLOR_Lab2RGB)
         out.setTo(Scalar(0.0, 0.0, 0.0), invalid) // keep black pixels black (apply_clahe_cv2)
 
-        val logits = runOnnx(clsSession, rgbToOnnxTensor(out))
-        return sigmoid(logits[0])
+        return rgbToOnnxTensor(out)
     }
 
     // ---- post-processing (mirrors crop_inf.py / eval_cc.py / crop_frames.py) --
