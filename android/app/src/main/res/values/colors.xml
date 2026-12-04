@@ -2,4 +2,11 @@
 <resources>
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
+    <color name="teal_700">#FF00695C</color>
+    <color name="teal_200">#FFB2DFDB</color>
+    <color name="teal_a200">#FF64FFDA</color>
+    <color name="surface_dim">#FFF5F5F5</color>
+    <color name="good">#FF1B5E20</color>
+    <color name="bad">#FFB71C1C</color>
+    <color name="mask_green">#FF00C853</color>
 </resources>

@@ -36,6 +36,9 @@ android {
 
 dependencies {
     implementation("androidx.activity:activity-ktx:1.9.3")
+    // UI only (no Compose): AppCompat + Material components for the toolbar/button/cards
+    implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("com.google.android.material:material:1.12.0")
     // ONNX Runtime for Android (loads the .onnx models exported by monai_preproc.export_mobile)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     // Official OpenCV Android AAR (classes + native libs per ABI incl. x86_64 emulators):

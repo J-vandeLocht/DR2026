@@ -7,11 +7,15 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
+import android.view.View
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.ProgressBar
 import android.widget.TextView
-import androidx.activity.ComponentActivity
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.Toolbar
+import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -53,15 +57,18 @@ import kotlin.math.roundToInt
  *   python -m monai_preproc.export_mobile --stage cls --backend onnx --checkpoint .../cls_fold_0.pth
  * Both take a fixed [1,3,S,S] float32 NCHW input named "input" and return "logits".
  */
-class MainActivity : ComponentActivity() {
+class MainActivity : AppCompatActivity() {
 
     private lateinit var ortEnv: OrtEnvironment
     private lateinit var segSession: OrtSession
     private lateinit var clsSession: OrtSession
 
-    private lateinit var imgOriginal: ImageView
-    private lateinit var imgCrop: ImageView
+    private lateinit var btnPick: Button
+    private lateinit var progress: ProgressBar
     private lateinit var txtResult: TextView
+    private lateinit var imgOriginal: ImageView
+    private lateinit var imgOverlay: ImageView
+    private lateinit var imgCrop: ImageView
 
     private val pickImage =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
@@ -71,19 +78,26 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
-        imgOriginal = findViewById(R.id.imgOriginal)
-        imgCrop = findViewById(R.id.imgCrop)
+        setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
+
+        btnPick = findViewById(R.id.btnPick)
+        progress = findViewById(R.id.progressRunning)
         txtResult = findViewById(R.id.txtResult)
-        findViewById<Button>(R.id.btnPick).setOnClickListener { pickImage.launch("image/*") }
+        imgOriginal = findViewById(R.id.imgOriginal)
+        imgOverlay = findViewById(R.id.imgOverlay)
+        imgCrop = findViewById(R.id.imgCrop)
+        btnPick.setOnClickListener { pickImage.launch("image/*") }
+
         try {
             if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
             ortEnv = OrtEnvironment.getEnvironment()
             // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
             segSession = ortEnv.createSession(assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
             clsSession = ortEnv.createSession(assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
-            txtResult.text = "Models loaded. Pick a fundus photo."
+            txtResult.setText(R.string.ready)
         } catch (e: Exception) {
             // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
             txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
                 "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
         }
@@ -92,7 +106,11 @@ class MainActivity : ComponentActivity() {
     // ---------------------------------------------------------------- pipeline
 
     private fun runPipeline(uri: Uri) {
-        post("Running seg + cls on CPU...")
+        runOnUiThread {
+            setBusy(true)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+            txtResult.setText(R.string.running)
+        }
         Thread {
             try {
                 val bitmap = BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
@@ -123,7 +141,11 @@ class MainActivity : ComponentActivity() {
                 val nz = MatOfPoint()
                 Core.findNonZero(mask, nz)
                 if (nz.empty()) {
-                    post("No retina found (empty mask).")
+                    runOnUiThread {
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                        txtResult.setText(R.string.no_retina)
+                    }
                     return@Thread
                 }
                 var x1 = Int.MAX_VALUE; var x2 = 0; var y1 = Int.MAX_VALUE; var y2 = 0
@@ -144,16 +166,58 @@ class MainActivity : ComponentActivity() {
                 val t2 = System.currentTimeMillis()
 
                 val cropBitmap = bgrToBitmap(crop)
+                val overlayBitmap = maskOverlay(bitmap, mask)
                 runOnUiThread {
+                    setBusy(false)
                     imgOriginal.setImageBitmap(bitmap)
+                    imgOverlay.setImageBitmap(overlayBitmap)
                     imgCrop.setImageBitmap(cropBitmap)
-                    txtResult.text = "seg ${t1 - t0} ms, cls ${t2 - t1} ms (CPU)\n" +
-                        "informative-frame prob = %.3f".format(clsProb)
+                    txtResult.text = "seg ${t1 - t0} ms · cls ${t2 - t1} ms (CPU)\n" +
+                        "Informative frame: %.1f %%".format(clsProb * 100)
+                    txtResult.setTextColor(
+                        ContextCompat.getColor(this, if (clsProb >= 0.5) R.color.good else R.color.bad)
+                    )
                 }
             } catch (e: Exception) {
-                post("Error: ${e.message}")
+                runOnUiThread {
+                    setBusy(false)
+                    txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                    txtResult.text = "Error: ${e.message}"
+                }
             }
         }.start()
+    }
+
+    private fun setBusy(busy: Boolean) {
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        btnPick.isEnabled = !busy
+    }
+
+    /** Green semi-transparent overlay on the mask pixels, for display only. */
+    private fun maskOverlay(bitmap: Bitmap, mask: Mat): Bitmap {
+        val w = bitmap.width; val h = bitmap.height
+        val orig = IntArray(w * h)
+        bitmap.getPixels(orig, 0, w, 0, 0, w, h)
+        val mb = ByteArray(w * h)
+        mask.get(0, 0, mb)
+        val green = ContextCompat.getColor(this, R.color.mask_green)
+        val gr = (green shr 16) and 0xFF; val gg = (green shr 8) and 0xFF; val gb = green and 0xFF
+        val a = 0.35f
+        val out = IntArray(w * h)
+        for (i in out.indices) {
+            val p = orig[i]
+            if (mb[i] != 0.toByte()) {
+                val r = ((1 - a) * ((p shr 16) and 0xFF) + a * gr).toInt()
+                val g = ((1 - a) * ((p shr 8) and 0xFF) + a * gg).toInt()
+                val b = ((1 - a) * (p and 0xFF) + a * gb).toInt()
+                out[i] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
+            } else {
+                out[i] = p
+            }
+        }
+        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        bmp.setPixels(out, 0, w, 0, 0, w, h)
+        return bmp
     }
 
     // ---- seg/cls inference -------------------------------------------------
@@ -335,8 +399,6 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun sigmoid(x: Float): Float = 1f / (1f + exp(-x))
-
-    private fun post(msg: String) = runOnUiThread { txtResult.text = msg }
 
     companion object {
         const val SEG_SIZE = 768 // unet_b1_768

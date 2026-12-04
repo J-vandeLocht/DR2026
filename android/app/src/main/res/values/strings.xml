@@ -1,3 +1,10 @@
 <resources>
-    <string name="app_name">DrRetina</string>
+    <string name="app_name">DR Retina</string>
+    <string name="pick_photo">Pick fundus photo</string>
+    <string name="running">Running seg + cls on CPU…</string>
+    <string name="ready">Models loaded. Pick a fundus photo.</string>
+    <string name="no_retina">No retina found (empty mask).</string>
+    <string name="label_input">Input frame</string>
+    <string name="label_mask">Seg mask overlay (largest CC + ellipse)</string>
+    <string name="label_crop">Retina crop (input to cls model)</string>
 </resources>
