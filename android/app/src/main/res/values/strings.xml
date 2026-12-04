@@ -7,4 +7,8 @@
     <string name="label_input">Input frame</string>
     <string name="label_mask">Seg mask overlay (largest CC + ellipse)</string>
     <string name="label_crop">Retina crop (input to cls model)</string>
+    <string name="pick_video">Pick video (mp4, seg 1×/s)</string>
+    <string name="label_video">Video + mask (mask interpolated between seconds)</string>
+    <string name="processing_video">Processing video… second %1$d/%2$d</string>
+    <string name="playing_video">Playing video with interpolated mask…</string>
 </resources>

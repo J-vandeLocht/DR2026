@@ -5,8 +5,11 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -66,16 +69,22 @@ class MainActivity : AppCompatActivity() {
     private var clsSize = 256
 
     private lateinit var btnPick: Button
+    private lateinit var btnPickVideo: Button
     private lateinit var progress: ProgressBar
     private lateinit var txtResult: TextView
     private lateinit var txtTimings: TextView
     private lateinit var imgOriginal: ImageView
     private lateinit var imgOverlay: ImageView
     private lateinit var imgCrop: ImageView
+    private lateinit var imgVideo: ImageView
 
     private val pickImage =
         registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
             if (uri != null) runPipeline(uri)
+        }
+    private val pickVideo =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null) processVideo(uri)
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -84,13 +93,16 @@ class MainActivity : AppCompatActivity() {
         setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
 
         btnPick = findViewById(R.id.btnPick)
+        btnPickVideo = findViewById(R.id.btnPickVideo)
         progress = findViewById(R.id.progressRunning)
         txtResult = findViewById(R.id.txtResult)
         txtTimings = findViewById(R.id.txtTimings)
         imgOriginal = findViewById(R.id.imgOriginal)
         imgOverlay = findViewById(R.id.imgOverlay)
         imgCrop = findViewById(R.id.imgCrop)
+        imgVideo = findViewById(R.id.imgVideo)
         btnPick.setOnClickListener { pickImage.launch("image/*") }
+        btnPickVideo.setOnClickListener { pickVideo.launch("video/*") }
 
         try {
             if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
@@ -256,6 +268,191 @@ class MainActivity : AppCompatActivity() {
         val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
         bmp.setPixels(out, 0, w, 0, 0, w, h)
         return bmp
+    }
+
+    // ---------------------------------------------------------------- video
+    //
+    // Whole-mp4 mode: sample 1 frame per second, run the full seg+cls pipeline on each
+    // (timed per step), then play the video at DISPLAY_FPS with the mask interpolated
+    // linearly between the per-second probability masks: m(t) = (1-a)*mask_k + a*mask_{k+1}.
+
+    private fun acc(label: String, sums: MutableMap<String, Long>, counts: MutableMap<String, Int>, t0nano: Long) {
+        sums[label] = (sums[label] ?: 0L) + (System.nanoTime() - t0nano) / 1_000_000
+        counts[label] = (counts[label] ?: 0) + 1
+    }
+
+    private fun processVideo(uri: Uri) {
+        runOnUiThread {
+            setBusy(true)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+            txtResult.setText(R.string.running)
+            txtTimings.text = ""
+        }
+        Thread {
+            val wall0 = System.nanoTime()
+            try {
+                val retriever = MediaMetadataRetriever()
+                retriever.setDataSource(this, uri)
+                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+                val nSec = ((durMs / 1000) + 1).toInt().coerceIn(1, MAX_VIDEO_SECONDS)
+                val probe = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                val fw = probe?.width ?: 1080
+                val fh = probe?.height ?: 1920
+                val dispW = DISP_W
+                val dispH = (fh * dispW / fw.toDouble()).roundToInt()
+
+                val sums = mutableMapOf<String, Long>()
+                val counts = mutableMapOf<String, Int>()
+                val dispFrames = ArrayList<Bitmap>()
+                val dispProbs = ArrayList<FloatArray>()   // per-second prob mask at display res
+                val cropBmps = ArrayList<Bitmap>()
+                val clsProbs = ArrayList<Float>()
+
+                for (k in 0 until nSec) {
+                    var t = System.nanoTime()
+                    val frame = retriever.getFrameAtTime(k * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    acc("sample frame (1/s)", sums, counts, t)
+                    if (frame == null) continue
+                    val bgr = bitmapToBgr(frame)
+
+                    t = System.nanoTime()
+                    val (sq, yOff, xOff, side) = padToSquare(bgr)
+                    acc("pad-to-square", sums, counts, t)
+                    t = System.nanoTime()
+                    val segInput = bgrToOnnxTensor(sq, segSize)
+                    acc("seg prep (resize+normalize)", sums, counts, t)
+                    t = System.nanoTime()
+                    val logits = runOnnx(segSession, segInput)
+                    acc("seg ONNX run", sums, counts, t)
+                    val prob = FloatArray(segSize * segSize) { i -> sigmoid(logits[i]) }
+
+                    t = System.nanoTime()
+                    val h = bgr.rows(); val w = bgr.cols()
+                    val probMat = Mat(segSize, segSize, CvType.CV_32FC1)
+                    probMat.put(0, 0, prob)
+                    val full = Mat()
+                    Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
+                    val frameProb = full.submat(Rect(xOff, yOff, w, h))
+                    val bin = Mat()
+                    Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT)
+                    val bin01 = Mat()
+                    bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
+                    val mask = fitEllipseOnCc(bin01)
+                    acc("seg postproc (thr/CC/ellipse)", sums, counts, t)
+
+                    t = System.nanoTime()
+                    val nz = MatOfPoint()
+                    Core.findNonZero(mask, nz)
+                    var crop = Mat.zeros(256, 256, CvType.CV_8UC3)
+                    if (!nz.empty()) {
+                        var x1 = Int.MAX_VALUE; var x2 = 0; var y1 = Int.MAX_VALUE; var y2 = 0
+                        for (p in nz.toArray()) {
+                            if (p.x < x1) x1 = p.x.toInt()
+                            if (p.x > x2) x2 = p.x.toInt()
+                            if (p.y < y1) y1 = p.y.toInt()
+                            if (p.y > y2) y2 = p.y.toInt()
+                        }
+                        val x2e = x2 + 1; val y2e = y2 + 1
+                        val masked = Mat()
+                        Core.bitwise_and(bgr, bgr, masked, mask)
+                        crop = cropAndPad(masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0, max(x2e - x1, y2e - y1))
+                    }
+                    acc("crop", sums, counts, t)
+
+                    t = System.nanoTime()
+                    val clsInput = clsPrepTensor(crop)
+                    acc("cls prep (resize+CLAHE)", sums, counts, t)
+                    t = System.nanoTime()
+                    val clsLogits = runOnnx(clsSession, clsInput)
+                    acc("cls ONNX run", sums, counts, t)
+                    clsProbs.add(sigmoid(clsLogits[0]))
+
+                    dispFrames.add(Bitmap.createScaledBitmap(frame, dispW, dispH, true))
+                    val dpMat = Mat()
+                    Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
+                    val dp = FloatArray(dispW * dispH)
+                    dpMat.get(0, 0, dp)
+                    dispProbs.add(dp)
+                    cropBmps.add(Bitmap.createScaledBitmap(bgrToBitmap(crop), 256, 256, true))
+
+                    runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
+                }
+                retriever.release()
+                val wallMs = (System.nanoTime() - wall0) / 1_000_000
+                val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
+                val summary = sums.entries.joinToString("\n") { (lbl, s) ->
+                    "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
+                } + "\ncls prob over video:  mean %.3f  min %.3f  max %.3f".format(
+                    meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f) +
+                    "\nprocessing total:  $wallMs ms  for $nSec s of video (1 seg/s)"
+                playVideo(dispFrames, dispProbs, cropBmps, summary)
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(false)
+                    txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                    txtResult.text = "Error: ${e.message}"
+                }
+            }
+        }.start()
+    }
+
+    /** Play the video at DISPLAY_FPS, morphing the mask between the per-second prob masks. */
+    private fun playVideo(dispFrames: List<Bitmap>, dispProbs: List<FloatArray>,
+                          cropBmps: List<Bitmap>, summary: String) {
+        if (dispFrames.isEmpty()) return
+        val nSec = dispFrames.size
+        val dispW = dispFrames[0].width
+        val dispH = dispFrames[0].height
+        val videoBitmap = Bitmap.createBitmap(dispW, dispH, Bitmap.Config.ARGB_8888)
+        val outPx = IntArray(dispW * dispH)
+        val green = ContextCompat.getColor(this, R.color.mask_green)
+        val gr = (green shr 16) and 0xFF; val gg = (green shr 8) and 0xFF; val gb = green and 0xFF
+        runOnUiThread {
+            setBusy(true)
+            txtResult.setText(R.string.playing_video)
+            txtTimings.text = summary
+            imgVideo.setImageBitmap(videoBitmap)
+            imgCrop.setImageBitmap(cropBmps[0])
+            val handler = Handler(Looper.getMainLooper())
+            val totalTicks = nSec * DISPLAY_FPS
+            var tick = 0
+            var lastK = -1
+            val runnable = object : Runnable {
+                override fun run() {
+                    val tSec = tick.toDouble() / DISPLAY_FPS
+                    val k = tSec.toInt().coerceAtMost(nSec - 1)
+                    val k1 = (k + 1).coerceAtMost(nSec - 1)
+                    val a = (tSec - k).toFloat().coerceIn(0f, 1f)
+                    val p0 = dispProbs[k]; val p1 = dispProbs[k1]
+                    dispFrames[k].getPixels(outPx, 0, dispW, 0, 0, dispW, dispH)
+                    for (i in outPx.indices) {
+                        val m = ((1 - a) * p0[i] + a * p1[i]).coerceIn(0f, 1f)
+                        if (m > 0.5f) {
+                            val alpha = (0.15f + 0.6f * (m - 0.5f) * 2f).coerceIn(0f, 0.75f)
+                            val p = outPx[i]
+                            val r = ((1 - alpha) * ((p shr 16) and 0xFF) + alpha * gr).toInt()
+                            val g = ((1 - alpha) * ((p shr 8) and 0xFF) + alpha * gg).toInt()
+                            val b = ((1 - alpha) * (p and 0xFF) + alpha * gb).toInt()
+                            outPx[i] = 0xFF000000.toInt() or (r shl 16) or (g shl 8) or b
+                        }
+                    }
+                    videoBitmap.setPixels(outPx, 0, dispW, 0, 0, dispW, dispH)
+                    imgVideo.setImageBitmap(videoBitmap)
+                    if (k != lastK) {
+                        imgCrop.setImageBitmap(cropBmps[k])
+                        lastK = k
+                    }
+                    tick++
+                    if (tick < totalTicks) handler.postDelayed(this, 1000L / DISPLAY_FPS)
+                    else {
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+                        txtResult.setText(R.string.ready)
+                    }
+                }
+            }
+            handler.post(runnable)
+        }
     }
 
     // ---- seg/cls inference -------------------------------------------------
@@ -448,5 +645,11 @@ class MainActivity : AppCompatActivity() {
         val info = session.inputInfo["input"]!!.info
         val shape = (info as ai.onnxruntime.TensorInfo).shape
         return shape[2].toInt()
+    }
+
+    private companion object {
+        const val DISPLAY_FPS = 8        // playback rate of the processed video
+        const val MAX_VIDEO_SECONDS = 60 // cap: only the first 60 s are processed
+        const val DISP_W = 240           // display width for the playback frames
     }
 }
