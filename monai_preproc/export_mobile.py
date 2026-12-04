@@ -151,16 +151,16 @@ def export_onnx(checkpoint, out_path, stage="seg", img_size=None, opset=17,
 
 
 def _calibration_tensors(checkpoint, stage, fold, n, ann_csv, splits_csv, img_dir,
-                         crops_dir, info_split_csv):
+                         crops_dir, info_split_csv, img_size=None):
     """First n val inputs (numpy [1,3,S,S]) through the stage's exact val transform chain --
     used to calibrate static quantization."""
     cfg = load_config_for(Path(checkpoint))
     if stage == "seg":
         _, val_df = load_seg_fold(ann_csv, splits_csv, fold)
-        ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size))
+        ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(img_size or cfg.seg_img_size))
         return [ds[i]["image"].unsqueeze(0).numpy() for i in range(min(n, len(ds)))]
     samples = build_cls_samples(fold, "val", crops_dir, info_split_csv)
-    ds = ClsDataset(samples[:n], cls_val_transforms(cfg.cls_img_size))
+    ds = ClsDataset(samples[:n], cls_val_transforms(img_size or cfg.cls_img_size))
     return [ds[i][0].unsqueeze(0).numpy() for i in range(len(ds))]
 
 
@@ -210,7 +210,7 @@ def quantize_onnx_static(onnx_path, out_path, cal_tensors, log=print):
 
 def parity_check(checkpoint, model_path, fold, ann_csv, splits_csv, img_dir, n=8,
                  stage="seg", backend="torchscript", crops_dir=None, info_split_csv=None,
-                 device="cpu", log=print):
+                 device="cpu", img_size=None, log=print):
     """Eager vs exported model on the first n val samples of <fold>.
 
     seg: val frames of the cropping split CSV -> max |logit diff| (must be ~0) and
@@ -226,7 +226,7 @@ def parity_check(checkpoint, model_path, fold, ann_csv, splits_csv, img_dir, n=8
     with torch.no_grad():
         if stage == "seg":
             _, val_df = load_seg_fold(ann_csv, splits_csv, fold)
-            ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size))
+            ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(img_size or cfg.seg_img_size))
             ious = []
             for i in range(min(n, len(ds))):
                 item = ds[i]
@@ -243,7 +243,7 @@ def parity_check(checkpoint, model_path, fold, ann_csv, splits_csv, img_dir, n=8
                 f"max|logit diff|={res['max_logit_diff']:.3e}, mean IoU vs GT={res['mean_iou']:.4f}")
         else:
             samples = build_cls_samples(fold, "val", crops_dir, info_split_csv)
-            ds = ClsDataset(samples[:n], cls_val_transforms(cfg.cls_img_size))
+            ds = ClsDataset(samples[:n], cls_val_transforms(img_size or cfg.cls_img_size))
             probs, labels = [], []
             for i in range(len(ds)):
                 x, y = ds[i]
@@ -310,7 +310,7 @@ def main(argv=None):
         return parity_check(ckpt, model_path, args.fold, args.ann_csv, args.splits_csv,
                             args.img_dir, n=args.parity, stage=args.stage, backend=args.backend,
                             crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
-                            device="cpu")
+                            device="cpu", img_size=args.img_size)
 
     base = _parity(out)
     if args.quantize:
@@ -339,7 +339,7 @@ def main(argv=None):
                       f"static QDQ with calibration on val fold {args.fold}")
             cal = _calibration_tensors(ckpt, args.stage, args.fold, 64, args.ann_csv,
                                        args.splits_csv, args.img_dir, args.crops_dir,
-                                       args.info_split_csv)
+                                       args.info_split_csv, img_size=args.img_size)
             quantize_onnx_static(out, qout, cal)
             m_st = _parity(qout)
             print(f"int8 (static QDQ) -> {qout.name}: "
