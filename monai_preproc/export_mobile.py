@@ -161,17 +161,28 @@ def quantize_onnx(onnx_path, out_path, log=print):
     from onnxruntime.quantization import quantize_dynamic, QuantType, QuantFormat
     onnx_path, out_path = Path(onnx_path), Path(out_path)
     src = onnx_path
+    pre = onnx_path.with_name(onnx_path.stem + "_pre.onnx")
     try:
-        # in some onnxruntime versions `preprocess` is a module, in others a function
+        # API name varies across onnxruntime versions: function, module.preprocess, or CLI only
         from onnxruntime.quantization import preprocess as _pre
-        pre_fn = _pre if callable(_pre) else _pre.preprocess
-        pre = onnx_path.with_name(onnx_path.stem + "_pre.onnx")
-        pre_fn(str(onnx_path), str(pre))
-        src = pre
-        log(f"preprocessed -> {pre.name}")
-    except Exception as e:  # older onnxruntime without preprocess: quantize the raw export
-        log(f"WARNING: preprocess unavailable ({e}); quantizing the raw export "
-            f"(check the parity IoU carefully -- it can collapse on FlexibleUNet)")
+        pre_fn = _pre if callable(_pre) else getattr(_pre, "preprocess", None)
+        if pre_fn is not None:
+            pre_fn(str(onnx_path), str(pre))
+            src = pre
+            log(f"preprocessed -> {pre.name}")
+        else:
+            raise AttributeError("no callable preprocess attribute")
+    except Exception as e:
+        import subprocess
+        import sys
+        r = subprocess.run([sys.executable, "-m", "onnxruntime.quantization.preprocess",
+                            str(onnx_path), str(pre)], capture_output=True, text=True)
+        if r.returncode == 0 and pre.exists():
+            src = pre
+            log(f"preprocessed (CLI) -> {pre.name}")
+        else:
+            log(f"WARNING: preprocess unavailable ({e}); quantizing the raw export "
+                f"(check the parity IoU carefully -- it can collapse on FlexibleUNet)")
     # QDQ format (QuantizeLinear/DequantizeLinear nodes) is far more robust for
     # EfficientNet-style dynamic-padding graphs than the default QOperator format
     quantize_dynamic(str(src), str(out_path), weight_type=QuantType.QInt8,
