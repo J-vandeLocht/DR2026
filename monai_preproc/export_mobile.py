@@ -322,16 +322,21 @@ def main(argv=None):
         # 1) dynamic QDQ; 2) if the metric degrades by more than 0.02 vs fp32, static QDQ
         #    calibrated on real val samples (robust for FlexibleUNet); keep the passing one
         dyn = out.with_name(out.stem + "_int8_dyn.onnx")
-        quantize_onnx_dynamic(out, dyn)
-        m_dyn = _parity(dyn)
+        m_dyn = None
+        try:
+            quantize_onnx_dynamic(out, dyn)
+            m_dyn = _parity(dyn)
+        except Exception as e:
+            print(f"dynamic QDQ failed ({type(e).__name__}: {e}) -> static QDQ with calibration")
         dyn_metric = m_dyn[metric_key] if m_dyn else None
-        if dyn_metric is None or base_metric is None or dyn_metric >= base_metric - 0.02:
+        if m_dyn is not None and (base_metric is None or dyn_metric >= base_metric - 0.02):
             shutil.move(str(dyn), str(qout))
             print(f"int8 (dynamic QDQ) -> {qout.name}: {metric_key}={dyn_metric} "
                   f"(fp32 {base_metric})")
         else:
-            print(f"dynamic QDQ degraded {metric_key}={dyn_metric} vs fp32 {base_metric} -> "
-                  f"static QDQ with calibration on val fold {args.fold}")
+            if m_dyn is not None:
+                print(f"dynamic QDQ degraded {metric_key}={dyn_metric} vs fp32 {base_metric} -> "
+                      f"static QDQ with calibration on val fold {args.fold}")
             cal = _calibration_tensors(ckpt, args.stage, args.fold, 64, args.ann_csv,
                                        args.splits_csv, args.img_dir, args.crops_dir,
                                        args.info_split_csv)
