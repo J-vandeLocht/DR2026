@@ -93,10 +93,14 @@ class MainActivity : AppCompatActivity() {
         try {
             if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
             ortEnv = OrtEnvironment.getEnvironment()
-            // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
-            segSession = ortEnv.createSession(assetFilePath("seg_fold_0.onnx"), OrtSession.SessionOptions())
-            clsSession = ortEnv.createSession(assetFilePath("cls_fold_0.onnx"), OrtSession.SessionOptions())
+            // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession.
+            // Prefer the int8-quantized variant when present in assets (much faster on CPU).
+            val segAsset = modelAsset("seg_fold_0.onnx")
+            val clsAsset = modelAsset("cls_fold_0.onnx")
+            segSession = ortEnv.createSession(assetFilePath(segAsset), OrtSession.SessionOptions())
+            clsSession = ortEnv.createSession(assetFilePath(clsAsset), OrtSession.SessionOptions())
             txtResult.setText(R.string.ready)
+            txtTimings.text = "models: $segAsset · $clsAsset"
         } catch (e: Exception) {
             // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
@@ -417,6 +421,12 @@ class MainActivity : AppCompatActivity() {
         val b = Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888)
         Utils.matToBitmap(rgba, b)
         return b
+    }
+
+    /** "x.onnx" -> "x_int8.onnx" if that quantized variant exists in assets, else "x.onnx". */
+    private fun modelAsset(base: String): String {
+        val q = base.replace(".onnx", "_int8.onnx")
+        return if (assets.list("")?.contains(q) == true) q else base
     }
 
     private fun assetFilePath(name: String): String {

@@ -149,6 +149,18 @@ def export_onnx(checkpoint, out_path, stage="seg", img_size=None, opset=17,
     return info
 
 
+def quantize_onnx(onnx_path, out_path, log=print):
+    """Dynamic int8 quantization of an exported .onnx (weights -> QUInt8). Usually 2-4x
+    faster on phone CPUs and ~4x smaller, with a small accuracy cost -- the parity check
+    after it shows the IoU/PR-AUC impact."""
+    from onnxruntime.quantization import quantize_dynamic, QuantType
+    onnx_path, out_path = Path(onnx_path), Path(out_path)
+    quantize_dynamic(str(onnx_path), str(out_path), weight_type=QuantType.QUInt8)
+    log(f"quantized int8 -> {out_path} ({out_path.stat().st_size / 1e6:.1f} MB, "
+        f"fp32 was {onnx_path.stat().st_size / 1e6:.1f} MB)")
+    return out_path
+
+
 def parity_check(checkpoint, model_path, fold, ann_csv, splits_csv, img_dir, n=8,
                  stage="seg", backend="torchscript", crops_dir=None, info_split_csv=None,
                  device="cpu", log=print):
@@ -221,6 +233,9 @@ def main(argv=None):
     p.add_argument("--fold", type=int, default=0, help="val fold used by the parity check")
     p.add_argument("--parity", type=int, default=8,
                    help="number of val samples for the parity check (0 disables it)")
+    p.add_argument("--quantize", choices=["int8"], default=None,
+                   help="also write a dynamically quantized <stem>_int8.onnx next to --out and "
+                        "parity-check it (expect a small nonzero logit diff, similar IoU/PR-AUC)")
     # seg parity data:
     p.add_argument("--ann_csv", default="cropping/annotations_cropping_2025.csv")
     p.add_argument("--splits_csv", default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
@@ -240,11 +255,20 @@ def main(argv=None):
                            optimize=not args.no_optimize, device=args.device)
     else:
         export_onnx(ckpt, out, stage=args.stage, img_size=args.img_size, device=args.device)
+    if args.quantize:
+        if args.backend != "onnx":
+            raise SystemExit("--quantize only supports --backend onnx")
+        qout = quantize_onnx(out, out.with_name(out.stem + "_int8.onnx"))
     if args.parity:
         parity_check(ckpt, out, args.fold, args.ann_csv, args.splits_csv, args.img_dir,
                      n=args.parity, stage=args.stage, backend=args.backend,
                      crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
                      device="cpu")
+        if args.quantize:
+            parity_check(ckpt, qout, args.fold, args.ann_csv, args.splits_csv, args.img_dir,
+                         n=args.parity, stage=args.stage, backend=args.backend,
+                         crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
+                         device="cpu")
 
 
 if __name__ == "__main__":
