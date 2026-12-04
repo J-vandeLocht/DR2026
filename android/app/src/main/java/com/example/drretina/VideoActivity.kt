@@ -149,7 +149,9 @@ class VideoActivity : AppCompatActivity() {
                 val probDisp = ArrayList<FloatArray>() // [nSec] dispH*dispW, for the overlay
                 for (k in 0 until nSec) {
                     var t = System.nanoTime()
-                    val frame = retriever.getFrameAtTime(k * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    // OPTION_CLOSEST (not CLOSEST_SYNC): we want the actual frame at second k,
+                    // not the nearest keyframe (keyframes are ~1 s apart on phone videos)
+                    val frame = retriever.getFrameAtTime(k * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
                     acc("sample seg frame (1/s)", sums, counts, t)
                     if (frame == null) {
                         probWork.add(FloatArray(workH * workW))
@@ -182,7 +184,10 @@ class VideoActivity : AppCompatActivity() {
                 for (i in 0 until nFrames) {
                     val tSec = i * step / fps
                     var t = System.nanoTime()
-                    val frame = retriever.getFrameAtTime((tSec * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                    // OPTION_CLOSEST: decode the true frame at tSec. CLOSEST_SYNC would return
+                    // the nearest keyframe (~1/s), making the video itself run at ~1 fps
+                    // while only the interpolated mask overlay moved at the original fps.
+                    val frame = retriever.getFrameAtTime((tSec * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
                     acc("extract frame", sums, counts, t)
                     if (frame == null) continue
                     origDisp.add(Bitmap.createScaledBitmap(frame, dispW, dispH, true))
