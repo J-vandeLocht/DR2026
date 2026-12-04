@@ -62,6 +62,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var ortEnv: OrtEnvironment
     private lateinit var segSession: OrtSession
     private lateinit var clsSession: OrtSession
+    private var segSize = 768 // overwritten from the loaded model's input shape
+    private var clsSize = 256
 
     private lateinit var btnPick: Button
     private lateinit var progress: ProgressBar
@@ -99,8 +101,10 @@ class MainActivity : AppCompatActivity() {
             val clsAsset = modelAsset("cls_fold_0.onnx")
             segSession = ortEnv.createSession(assetFilePath(segAsset), OrtSession.SessionOptions())
             clsSession = ortEnv.createSession(assetFilePath(clsAsset), OrtSession.SessionOptions())
+            segSize = inputSizeOf(segSession)
+            clsSize = inputSizeOf(clsSession)
             txtResult.setText(R.string.ready)
-            txtTimings.text = "models: $segAsset · $clsAsset"
+            txtTimings.text = "models: $segAsset (${segSize}px) · $clsAsset (${clsSize}px)"
         } catch (e: Exception) {
             // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
@@ -139,16 +143,16 @@ class MainActivity : AppCompatActivity() {
                 // ---- seg stage: pad to square, model at 768 ----
                 val (sq, yOff, xOff, side) = timed("pad-to-square", timings) { padToSquare(frame) }
                 val segInput = timed("seg prep (resize 768 + normalize + CHW)", timings) {
-                    bgrToOnnxTensor(sq, SEG_SIZE)
+                    bgrToOnnxTensor(sq, segSize)
                 }
                 val segLogits = timed("seg ONNX run @768 (CPU)", timings) { runOnnx(segSession, segInput) }
-                val prob = FloatArray(SEG_SIZE * SEG_SIZE) { i -> sigmoid(segLogits[i]) }
+                val prob = FloatArray(segSize * segSize) { i -> sigmoid(segLogits[i]) }
 
                 // map the prob mask back to the original frame (crop_inf.py)
                 val h = frame.rows()
                 val w = frame.cols()
                 val full = timed("prob resize to frame", timings) {
-                    val probMat = Mat(SEG_SIZE, SEG_SIZE, CvType.CV_32FC1)
+                    val probMat = Mat(segSize, segSize, CvType.CV_32FC1)
                     probMat.put(0, 0, prob)
                     val f = Mat()
                     Imgproc.resize(probMat, f, Size(side.toDouble(), side.toDouble()))
@@ -303,7 +307,7 @@ class MainActivity : AppCompatActivity() {
         val rgb = Mat()
         Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
         val resized = Mat()
-        Imgproc.resize(rgb, resized, Size(CLS_SIZE.toDouble(), CLS_SIZE.toDouble()))
+        Imgproc.resize(rgb, resized, Size(clsSize.toDouble(), clsSize.toDouble()))
 
         val ch = ArrayList<Mat>()
         Core.split(resized, ch)
@@ -439,8 +443,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun sigmoid(x: Float): Float = 1f / (1f + exp(-x))
 
-    companion object {
-        const val SEG_SIZE = 768 // unet_b1_768
-        const val CLS_SIZE = 256 // cls_b0_256
+    /** Input spatial size S of a [1,3,S,S] ONNX input named "input". */
+    private fun inputSizeOf(session: OrtSession): Int {
+        val info = session.inputInfo["input"]!!.info
+        val shape = (info as ai.onnxruntime.TensorInfo).shape
+        return shape[2].toInt()
     }
 }
