@@ -158,19 +158,24 @@ def quantize_onnx(onnx_path, out_path, log=print):
     conv padding confuse its shape inference -> IoU collapse). Running ORT's preprocess()
     first (shape inference + optimizer) fixes that; without it the quantized model is
     garbage, so we always preprocess when available (onnxruntime >= 1.16)."""
-    from onnxruntime.quantization import quantize_dynamic, QuantType
+    from onnxruntime.quantization import quantize_dynamic, QuantType, QuantFormat
     onnx_path, out_path = Path(onnx_path), Path(out_path)
     src = onnx_path
     try:
-        from onnxruntime.quantization import preprocess
+        # in some onnxruntime versions `preprocess` is a module, in others a function
+        from onnxruntime.quantization import preprocess as _pre
+        pre_fn = _pre if callable(_pre) else _pre.preprocess
         pre = onnx_path.with_name(onnx_path.stem + "_pre.onnx")
-        preprocess(str(onnx_path), str(pre))
+        pre_fn(str(onnx_path), str(pre))
         src = pre
         log(f"preprocessed -> {pre.name}")
     except Exception as e:  # older onnxruntime without preprocess: quantize the raw export
         log(f"WARNING: preprocess unavailable ({e}); quantizing the raw export "
             f"(check the parity IoU carefully -- it can collapse on FlexibleUNet)")
-    quantize_dynamic(str(src), str(out_path), weight_type=QuantType.QUInt8)
+    # QDQ format (QuantizeLinear/DequantizeLinear nodes) is far more robust for
+    # EfficientNet-style dynamic-padding graphs than the default QOperator format
+    quantize_dynamic(str(src), str(out_path), weight_type=QuantType.QInt8,
+                     quant_format=QuantFormat.QDQ, op_types_to_quantize=["Conv", "MatMul"])
     log(f"quantized int8 -> {out_path} ({out_path.stat().st_size / 1e6:.1f} MB, "
         f"fp32 was {onnx_path.stat().st_size / 1e6:.1f} MB)")
     return out_path
