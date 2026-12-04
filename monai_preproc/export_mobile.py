@@ -150,12 +150,27 @@ def export_onnx(checkpoint, out_path, stage="seg", img_size=None, opset=17,
 
 
 def quantize_onnx(onnx_path, out_path, log=print):
-    """Dynamic int8 quantization of an exported .onnx (weights -> QUInt8). Usually 2-4x
-    faster on phone CPUs and ~4x smaller, with a small accuracy cost -- the parity check
-    after it shows the IoU/PR-AUC impact."""
+    """Dynamic int8 quantization of an exported .onnx. Usually 2-4x faster on phone CPUs
+    and ~4x smaller, with a small accuracy cost -- the parity check after it shows the
+    IoU/PR-AUC impact.
+
+    NOTE: quantize_dynamic alone breaks on FlexibleUNet (int64 Slice outputs from the
+    conv padding confuse its shape inference -> IoU collapse). Running ORT's preprocess()
+    first (shape inference + optimizer) fixes that; without it the quantized model is
+    garbage, so we always preprocess when available (onnxruntime >= 1.16)."""
     from onnxruntime.quantization import quantize_dynamic, QuantType
     onnx_path, out_path = Path(onnx_path), Path(out_path)
-    quantize_dynamic(str(onnx_path), str(out_path), weight_type=QuantType.QUInt8)
+    src = onnx_path
+    try:
+        from onnxruntime.quantization import preprocess
+        pre = onnx_path.with_name(onnx_path.stem + "_pre.onnx")
+        preprocess(str(onnx_path), str(pre))
+        src = pre
+        log(f"preprocessed -> {pre.name}")
+    except Exception as e:  # older onnxruntime without preprocess: quantize the raw export
+        log(f"WARNING: preprocess unavailable ({e}); quantizing the raw export "
+            f"(check the parity IoU carefully -- it can collapse on FlexibleUNet)")
+    quantize_dynamic(str(src), str(out_path), weight_type=QuantType.QUInt8)
     log(f"quantized int8 -> {out_path} ({out_path.stat().st_size / 1e6:.1f} MB, "
         f"fp32 was {onnx_path.stat().st_size / 1e6:.1f} MB)")
     return out_path
