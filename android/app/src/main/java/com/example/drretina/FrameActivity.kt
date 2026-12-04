@@ -1,0 +1,149 @@
+package com.example.drretina
+
+import android.graphics.BitmapFactory
+import android.net.Uri
+import android.os.Bundle
+import android.view.View
+import android.widget.Button
+import android.widget.ImageView
+import android.widget.ProgressBar
+import android.widget.TextView
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.widget.Toolbar
+import androidx.core.content.ContextCompat
+import org.opencv.core.Core
+
+/**
+ * Single-frame page: pick a photo -> seg (unet_b1_768) -> largest-CC + ellipse lens
+ * mask -> square lens crop -> cls (cls_b0_256 + CLAHE) -> informative probability.
+ * All model/image code lives in [Pipeline]; this class only wires UI + timings.
+ */
+class FrameActivity : AppCompatActivity() {
+
+    private lateinit var pipeline: Pipeline
+
+    private lateinit var btnPick: Button
+    private lateinit var progress: ProgressBar
+    private lateinit var txtResult: TextView
+    private lateinit var txtTimings: TextView
+    private lateinit var imgOriginal: ImageView
+    private lateinit var imgOverlay: ImageView
+    private lateinit var imgCrop: ImageView
+
+    private val pickImage =
+        registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
+            if (uri != null) runPipeline(uri)
+        }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        setContentView(R.layout.activity_frame)
+        setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
+
+        btnPick = findViewById(R.id.btnPick)
+        progress = findViewById(R.id.progressRunning)
+        txtResult = findViewById(R.id.txtResult)
+        txtTimings = findViewById(R.id.txtTimings)
+        imgOriginal = findViewById(R.id.imgOriginal)
+        imgOverlay = findViewById(R.id.imgOverlay)
+        imgCrop = findViewById(R.id.imgCrop)
+        btnPick.setOnClickListener { pickImage.launch("image/*") }
+
+        try {
+            pipeline = Pipeline(this)
+            pipeline.loadModels()
+            txtResult.setText(R.string.ready)
+            txtTimings.text = "models: ${pipeline.loadedModelNames()}"
+        } catch (e: Exception) {
+            // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+            txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
+                "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
+        }
+    }
+
+    override fun onDestroy() {
+        if (::pipeline.isInitialized) pipeline.close()
+        super.onDestroy()
+    }
+
+    private fun runPipeline(uri: Uri) {
+        runOnUiThread {
+            setBusy(true)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+            txtResult.setText(R.string.running)
+            txtTimings.text = ""
+        }
+        Thread {
+            val timings = mutableListOf<Pair<String, Long>>()
+            val wall0 = System.nanoTime()
+            try {
+                val bitmap = timed("decode image", timings) {
+                    BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
+                        ?: throw IllegalStateException("could not decode image")
+                }
+                val frame = timed("bitmap->BGR Mat", timings) { pipeline.bitmapToBgr(bitmap) }
+
+                // ---- seg stage: pad-to-square, ONNX @segSize, prob back at frame res ----
+                val frameProb = timed("seg @${pipeline.segSize} (pad+ONNX+resize)", timings) {
+                    pipeline.segProbMat(frame)
+                }
+
+                // ---- postproc: thr 0.5 -> largest CC -> fitEllipse = lens mask ----
+                val mask = timed("thr 0.5 + largest CC + fitEllipse (lens)", timings) {
+                    pipeline.ellipseMaskFromProb(frameProb)
+                }
+                if (Core.countNonZero(mask) == 0) {
+                    runOnUiThread {
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                        txtResult.setText(R.string.no_retina)
+                    }
+                    return@Thread
+                }
+
+                // ---- square lens crop around the mask bbox (black padding outside) ----
+                val crop = timed("lens crop (mask + crop_and_pad)", timings) {
+                    pipeline.cropFromMask(frame, mask)
+                }
+
+                // ---- cls stage: crop -> resize clsSize + CLAHE -> informative prob ----
+                val clsProb = timed("cls @${pipeline.clsSize} (CLAHE + ONNX)", timings) {
+                    pipeline.clsProb(crop)
+                }
+
+                val outBitmaps = timed("output bitmaps (crop + overlay)", timings) {
+                    Pair(
+                        pipeline.bgrToBitmap(crop),
+                        pipeline.maskOverlay(bitmap, mask, ContextCompat.getColor(this, R.color.mask_green))
+                    )
+                }
+                val wallMs = (System.nanoTime() - wall0) / 1_000_000
+                runOnUiThread {
+                    setBusy(false)
+                    imgOriginal.setImageBitmap(bitmap)
+                    imgOverlay.setImageBitmap(outBitmaps.second)
+                    imgCrop.setImageBitmap(outBitmaps.first)
+                    txtResult.text = "Informative frame: %.1f %%".format(clsProb * 100)
+                    txtResult.setTextColor(
+                        ContextCompat.getColor(this, if (clsProb >= 0.5f) R.color.good else R.color.bad)
+                    )
+                    txtTimings.text = timings.joinToString("\n") { "${it.first}:  ${it.second} ms" } +
+                        "\ntotal:  $wallMs ms"
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    setBusy(false)
+                    txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                    txtResult.text = "Error: ${e.message}"
+                }
+            }
+        }.start()
+    }
+
+    private fun setBusy(busy: Boolean) {
+        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        btnPick.isEnabled = !busy
+    }
+}

@@ -1,3 +1,5 @@
+android/app/src/main/assets/
+
 # Analysis and project directories
 binary_transformer_attention_analysis/
 
@@ -33,6 +35,7 @@ dino/logs/
 # Informative frames
 informative_frames/models/
 informative_frames/train_vis/
+informative_frames/label_plots/
 
 # MIL
 mil/models/
@@ -54,6 +57,7 @@ results/*.tmp
 tmp/
 occlusion_results/
 transformer_attention_analysis/
+results/
 
 # Model checkpoints
 *.ckpt

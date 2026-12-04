@@ -1,0 +1,21 @@
+<resources>
+    <string name="app_name">DR Retina</string>
+    <string name="menu_hint">What do you want to process?</string>
+    <string name="mode_frame">Single frame</string>
+    <string name="mode_video">Single video</string>
+    <string name="pick_photo">Pick fundus photo</string>
+    <string name="pick_video">Pick video (mp4, first 30 s)</string>
+    <string name="replay">Replay video</string>
+    <string name="running">Running seg + cls on CPU…</string>
+    <string name="ready">Models loaded. Pick a frame or a video.</string>
+    <string name="replay_hint">Done — press Replay to watch again, or pick another video.</string>
+    <string name="no_retina">No retina found (empty mask).</string>
+    <string name="label_input">Input frame</string>
+    <string name="label_mask">Seg mask overlay (largest CC + ellipse)</string>
+    <string name="label_crop">Lens crop — ellipse crop (input to cls model)</string>
+    <string name="label_video_orig">Original video (original fps, mask overlay)</string>
+    <string name="label_video_lens">Lens-cropped video (ellipse crop per frame, original fps)</string>
+    <string name="label_video_info">Informative frames only (lens crops, cls ≥ 0.5, original fps)</string>
+    <string name="processing_video">Processing… %1$d/%2$d</string>
+    <string name="playing_video">Playing videos (original fps)…</string>
+</resources>
