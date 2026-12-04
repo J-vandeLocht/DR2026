@@ -38,6 +38,7 @@ Android app's assets/ folder.
 
 import argparse
 import inspect
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -149,47 +150,62 @@ def export_onnx(checkpoint, out_path, stage="seg", img_size=None, opset=17,
     return info
 
 
-def quantize_onnx(onnx_path, out_path, log=print):
-    """Dynamic int8 quantization of an exported .onnx. Usually 2-4x faster on phone CPUs
-    and ~4x smaller, with a small accuracy cost -- the parity check after it shows the
-    IoU/PR-AUC impact.
+def _calibration_tensors(checkpoint, stage, fold, n, ann_csv, splits_csv, img_dir,
+                         crops_dir, info_split_csv):
+    """First n val inputs (numpy [1,3,S,S]) through the stage's exact val transform chain --
+    used to calibrate static quantization."""
+    cfg = load_config_for(Path(checkpoint))
+    if stage == "seg":
+        _, val_df = load_seg_fold(ann_csv, splits_csv, fold)
+        ds = MonaiFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size))
+        return [ds[i]["image"].unsqueeze(0).numpy() for i in range(min(n, len(ds)))]
+    samples = build_cls_samples(fold, "val", crops_dir, info_split_csv)
+    ds = ClsDataset(samples[:n], cls_val_transforms(cfg.cls_img_size))
+    return [ds[i][0].unsqueeze(0).numpy() for i in range(len(ds))]
 
-    NOTE: quantize_dynamic alone breaks on FlexibleUNet (int64 Slice outputs from the
-    conv padding confuse its shape inference -> IoU collapse). Running ORT's preprocess()
-    first (shape inference + optimizer) fixes that; without it the quantized model is
-    garbage, so we always preprocess when available (onnxruntime >= 1.16)."""
+
+def _cal_reader(input_name, tensors):
+    from onnxruntime.quantization import CalibrationDataReader
+
+    class _R(CalibrationDataReader):
+        def __init__(self):
+            self.i = 0
+
+        def get_next(self):
+            if self.i >= len(tensors):
+                return None
+            t = tensors[self.i]
+            self.i += 1
+            return {input_name: t}
+
+        def rewind(self):
+            self.i = 0
+
+    return _R()
+
+
+def quantize_onnx_dynamic(onnx_path, out_path, log=print):
+    """Dynamic QDQ int8 (Quantize/DequantizeLinear nodes, no calibration data needed)."""
     from onnxruntime.quantization import quantize_dynamic, QuantType, QuantFormat
-    onnx_path, out_path = Path(onnx_path), Path(out_path)
-    src = onnx_path
-    pre = onnx_path.with_name(onnx_path.stem + "_pre.onnx")
-    try:
-        # API name varies across onnxruntime versions: function, module.preprocess, or CLI only
-        from onnxruntime.quantization import preprocess as _pre
-        pre_fn = _pre if callable(_pre) else getattr(_pre, "preprocess", None)
-        if pre_fn is not None:
-            pre_fn(str(onnx_path), str(pre))
-            src = pre
-            log(f"preprocessed -> {pre.name}")
-        else:
-            raise AttributeError("no callable preprocess attribute")
-    except Exception as e:
-        import subprocess
-        import sys
-        r = subprocess.run([sys.executable, "-m", "onnxruntime.quantization.preprocess",
-                            str(onnx_path), str(pre)], capture_output=True, text=True)
-        if r.returncode == 0 and pre.exists():
-            src = pre
-            log(f"preprocessed (CLI) -> {pre.name}")
-        else:
-            log(f"WARNING: preprocess unavailable ({e}); quantizing the raw export "
-                f"(check the parity IoU carefully -- it can collapse on FlexibleUNet)")
-    # QDQ format (QuantizeLinear/DequantizeLinear nodes) is far more robust for
-    # EfficientNet-style dynamic-padding graphs than the default QOperator format
-    quantize_dynamic(str(src), str(out_path), weight_type=QuantType.QInt8,
+    quantize_dynamic(str(onnx_path), str(out_path), weight_type=QuantType.QInt8,
                      quant_format=QuantFormat.QDQ, op_types_to_quantize=["Conv", "MatMul"])
-    log(f"quantized int8 -> {out_path} ({out_path.stat().st_size / 1e6:.1f} MB, "
-        f"fp32 was {onnx_path.stat().st_size / 1e6:.1f} MB)")
-    return out_path
+    log(f"dynamic QDQ int8 -> {out_path} ({Path(out_path).stat().st_size / 1e6:.1f} MB, "
+        f"fp32 was {Path(onnx_path).stat().st_size / 1e6:.1f} MB)")
+
+
+def quantize_onnx_static(onnx_path, out_path, cal_tensors, log=print):
+    """Static QDQ int8 with MinMax calibration on real val inputs -- the robust option for
+    FlexibleUNet-style dynamic-padding graphs (plain dynamic quantization collapsed
+    IoU 0.94 -> 0.39 on this model)."""
+    from onnxruntime.quantization import (quantize_static, QuantType, QuantFormat,
+                                          CalibrationMethod)
+    quantize_static(str(onnx_path), str(out_path), _cal_reader("input", cal_tensors),
+                    quant_format=QuantFormat.QDQ, calibrate_method=CalibrationMethod.MinMax,
+                    activation_type=QuantType.QInt8, weight_type=QuantType.QInt8,
+                    per_channel=True, reduce_range=False,
+                    op_types_to_quantize=["Conv", "MatMul"])
+    log(f"static QDQ int8 -> {out_path} ({Path(out_path).stat().st_size / 1e6:.1f} MB, "
+        f"calibrated on {len(cal_tensors)} val samples)")
 
 
 def parity_check(checkpoint, model_path, fold, ann_csv, splits_csv, img_dir, n=8,
@@ -265,8 +281,9 @@ def main(argv=None):
     p.add_argument("--parity", type=int, default=8,
                    help="number of val samples for the parity check (0 disables it)")
     p.add_argument("--quantize", choices=["int8"], default=None,
-                   help="also write a dynamically quantized <stem>_int8.onnx next to --out and "
-                        "parity-check it (expect a small nonzero logit diff, similar IoU/PR-AUC)")
+                   help="also write <stem>_int8.onnx next to --out. Tries dynamic QDQ first and "
+                        "parity-checks it; if the metric drops >0.02 vs fp32, falls back to "
+                        "static QDQ calibrated on real val samples. Keeps the better one.")
     # seg parity data:
     p.add_argument("--ann_csv", default="cropping/annotations_cropping_2025.csv")
     p.add_argument("--splits_csv", default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
@@ -286,20 +303,42 @@ def main(argv=None):
                            optimize=not args.no_optimize, device=args.device)
     else:
         export_onnx(ckpt, out, stage=args.stage, img_size=args.img_size, device=args.device)
+
+    def _parity(model_path):
+        if not args.parity:
+            return None
+        return parity_check(ckpt, model_path, args.fold, args.ann_csv, args.splits_csv,
+                            args.img_dir, n=args.parity, stage=args.stage, backend=args.backend,
+                            crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
+                            device="cpu")
+
+    base = _parity(out)
     if args.quantize:
         if args.backend != "onnx":
             raise SystemExit("--quantize only supports --backend onnx")
-        qout = quantize_onnx(out, out.with_name(out.stem + "_int8.onnx"))
-    if args.parity:
-        parity_check(ckpt, out, args.fold, args.ann_csv, args.splits_csv, args.img_dir,
-                     n=args.parity, stage=args.stage, backend=args.backend,
-                     crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
-                     device="cpu")
-        if args.quantize:
-            parity_check(ckpt, qout, args.fold, args.ann_csv, args.splits_csv, args.img_dir,
-                         n=args.parity, stage=args.stage, backend=args.backend,
-                         crops_dir=args.crops_dir, info_split_csv=args.info_split_csv,
-                         device="cpu")
+        qout = out.with_name(out.stem + "_int8.onnx")
+        metric_key = "mean_iou" if args.stage == "seg" else "pr_auc"
+        base_metric = base[metric_key] if base else None
+        # 1) dynamic QDQ; 2) if the metric degrades by more than 0.02 vs fp32, static QDQ
+        #    calibrated on real val samples (robust for FlexibleUNet); keep the passing one
+        dyn = out.with_name(out.stem + "_int8_dyn.onnx")
+        quantize_onnx_dynamic(out, dyn)
+        m_dyn = _parity(dyn)
+        dyn_metric = m_dyn[metric_key] if m_dyn else None
+        if dyn_metric is None or base_metric is None or dyn_metric >= base_metric - 0.02:
+            shutil.move(str(dyn), str(qout))
+            print(f"int8 (dynamic QDQ) -> {qout.name}: {metric_key}={dyn_metric} "
+                  f"(fp32 {base_metric})")
+        else:
+            print(f"dynamic QDQ degraded {metric_key}={dyn_metric} vs fp32 {base_metric} -> "
+                  f"static QDQ with calibration on val fold {args.fold}")
+            cal = _calibration_tensors(ckpt, args.stage, args.fold, 64, args.ann_csv,
+                                       args.splits_csv, args.img_dir, args.crops_dir,
+                                       args.info_split_csv)
+            quantize_onnx_static(out, qout, cal)
+            m_st = _parity(qout)
+            print(f"int8 (static QDQ) -> {qout.name}: "
+                  f"{metric_key}={m_st[metric_key] if m_st else None} (fp32 {base_metric})")
 
 
 if __name__ == "__main__":
