@@ -98,15 +98,15 @@ directory from a freshly pulled clone (see Step 1).
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
      the ellipse lens mask overlay, the lens crop, on-device timings, and the
      informative-frame probability.
-   - *Single video*: tap **"Pick video"** → choose an mp4. The whole clip is processed
-     (kept frames capped at 1200 — longer videos are sub-sampled, not truncated):
-     the mp4 is decoded **once in a single forward pass with a hardware `MediaCodec`**
-     (per-frame `getFrameAtTime` seeking was ~77 % of the runtime on the S23), rendered
-     into an RGBA `ImageReader` and rotated per `KEY_ROTATION` (portrait videos are coded
-     landscape), seg runs
-     once per second, every frame gets a backward-interpolated **ellipse lens crop** +
-     cls. Three synced videos play at the original fps: original + mask overlay,
-     lens-cropped, and informative-only lens crops. **Replay** re-plays the result.
+   - *Single video*: tap **"Pick video"** → choose an mp4. The whole clip is processed in
+     **two sweeps with `MediaMetadataRetriever`** (the framework decodes and color-converts
+     the frames — no manual native buffer handling): phase 1 runs seg once per second,
+     phase 2 processes every 2nd frame (15 fps at 30 fps native) with a forward-interpolated
+     **ellipse lens crop** + cls. `METADATA_KEY_VIDEO_ROTATION` is applied via
+     `Matrix.postRotate` so portrait videos (coded landscape) show upright. Three synced
+     videos play in **real time at the original fps** (each processed frame is held for
+     2 ticks): original + mask overlay, lens-cropped, informative-only lens crops.
+     **Replay** re-plays the result. Long videos are capped at 900 processed frames.
 
 ## Troubleshooting
 
