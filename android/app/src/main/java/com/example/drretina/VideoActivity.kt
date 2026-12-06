@@ -194,7 +194,7 @@ class VideoActivity : AppCompatActivity() {
                 // Output to an RGBA_8888 ImageReader surface: the framework does the
                 // YUV->RGBA conversion itself (manual plane reads gave swapped chroma /
                 // blue-purple frames on the S23, NV12-vs-NV21 order is device-dependent).
-                val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 4)
+                val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 2)
                 imageReader = reader
                 dec.configure(format, reader.surface, null, 0)
                 dec.start()
@@ -275,6 +275,7 @@ class VideoActivity : AppCompatActivity() {
                                             Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
                                             val dp = FloatArray(dispH * dispW)
                                             dpMat.get(0, 0, dp)
+                                            frameProb.release(); dpMat.release() // free native memory per second
                                             while (probDisp.size <= k) probDisp.add(dp.copyOf())
                                             probPrev = probCurr ?: pf
                                             probCurr = pf
@@ -288,6 +289,7 @@ class VideoActivity : AppCompatActivity() {
                                             val disp = Mat()
                                             Imgproc.resize(bgrFull, disp, Size(dispW.toDouble(), dispH.toDouble()))
                                             origDisp.add(pipeline.bgrToBitmap(disp))
+                                            disp.release()
                                             acc("scale to display", sums, counts, t)
 
                                             // backward-blended per-frame mask: m = (1-a)*p_{k-1} + a*p_k
@@ -303,15 +305,18 @@ class VideoActivity : AppCompatActivity() {
                                             val probMat = Mat(workH, workW, CvType.CV_32FC1)
                                             probMat.put(0, 0, interp)
                                             val mask = pipeline.ellipseMaskFromProb(probMat) // thr 0.5 -> largest CC -> fitEllipse
+                                            probMat.release()
                                             acc("lens fit (CC+ellipse) per frame", sums, counts, t)
 
                                             t = System.nanoTime()
                                             val cropBgr = pipeline.cropFromMask(work, mask)
+                                            mask.release()
                                             lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
                                             acc("lens crop per frame", sums, counts, t)
 
                                             t = System.nanoTime()
                                             val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
+                                            cropBgr.release()
                                             acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
                                             clsProbs.add(p)
                                             if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
@@ -319,11 +324,14 @@ class VideoActivity : AppCompatActivity() {
                                                 runOnUiThread { txtResult.text = getString(R.string.processing_video, origDisp.size, nFrames) }
                                             }
                                         }
+                                        bgrFull.release(); work.release() // free the big per-frame Mats
                                     }
                                 }
                                 decodedIdx++
                             }
-                            dec.releaseOutputBuffer(outIdx, true) // render into the ImageReader surface
+                            // render only non-empty buffers into the ImageReader surface
+                            // (rendering the zero-size EOS buffer crashes on some devices)
+                            dec.releaseOutputBuffer(outIdx, info.size > 0)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                         }
                     }
@@ -344,11 +352,13 @@ class VideoActivity : AppCompatActivity() {
                 val result = VideoResult(origDisp, probDisp, lensCrops, infoIdx, fps, step, summary)
                 lastResult = result
                 playVideo(result)
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                // Throwable (not just Exception): an OutOfMemoryError in this thread would
+                // otherwise kill the whole process silently (app "returns to home screen")
                 runOnUiThread {
                     setBusy(false)
                     txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-                    txtResult.text = "Error: ${e.message}"
+                    txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
                 }
             } finally {
                 try { codec?.stop(); codec?.release() } catch (_: Exception) {}
@@ -474,9 +484,9 @@ class VideoActivity : AppCompatActivity() {
     }
 
     private companion object {
-        const val MAX_FRAMES = 1200      // safety cap on kept frame count (memory); longer
+        const val MAX_FRAMES = 900       // safety cap on kept frame count (memory); longer
                                          // videos are sub-sampled via step, not truncated
-        const val DISP_W = 144           // display width for the three playback videos
-        const val CROP_DISP = 128        // stored lens-crop size per frame
+        const val DISP_W = 96            // display width for the three playback videos
+        const val CROP_DISP = 96         // stored lens-crop size per frame
     }
 }
