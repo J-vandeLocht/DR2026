@@ -2,6 +2,8 @@ package com.example.drretina
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -151,8 +153,32 @@ class VideoActivity : AppCompatActivity() {
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
                 val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
-                val rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                    ?.toIntOrNull() ?: 0
+                // Rotation: prefer the video track's KEY_ROTATION (read via MediaExtractor,
+                // metadata only -- no frame decoding); fall back to the retriever's
+                // METADATA_KEY_VIDEO_ROTATION. Some Samsung files only carry it in the track.
+                var rotation = -1
+                try {
+                    val ext = MediaExtractor()
+                    val afd = contentResolver.openAssetFileDescriptor(uri, "r")
+                    if (afd != null) {
+                        ext.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
+                        for (i in 0 until ext.trackCount) {
+                            val f = ext.getTrackFormat(i)
+                            val m = f.getString(MediaFormat.KEY_MIME)
+                            if (m != null && m.startsWith("video/") && f.containsKey(MediaFormat.KEY_ROTATION)) {
+                                rotation = f.getInteger(MediaFormat.KEY_ROTATION)
+                                break
+                            }
+                        }
+                        ext.release()
+                        afd.close()
+                    }
+                } catch (_: Exception) {}
+                if (rotation < 0) {
+                    rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                        ?.toIntOrNull() ?: 0
+                }
+                rotation = ((rotation % 360) + 360) % 360
                 val probe = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
                 val cfw = probe?.width ?: 1080   // coded (unrotated) dims
                 val cfh = probe?.height ?: 1920
@@ -367,7 +393,7 @@ class VideoActivity : AppCompatActivity() {
         const val FRAME_STEP = 2         // process every 2nd frame (15 fps at 30 fps native);
                                          // playback stays real-time by holding each frame
         const val MAX_FRAMES = 900       // safety cap on processed frame count (memory)
-        const val DISP_W = 96            // display width for the three playback videos
-        const val CROP_DISP = 96         // stored lens-crop size per frame
+        const val DISP_W = 192           // display width for the three playback videos
+        const val CROP_DISP = 128        // stored lens-crop size per frame
     }
 }
