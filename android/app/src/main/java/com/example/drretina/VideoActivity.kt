@@ -41,10 +41,8 @@ import kotlin.math.roundToInt
  *
  * Frames come from ONE sequential hardware decode pass (MediaExtractor + MediaCodec ->
  * Surface(SurfaceTexture) -> PixelCopy into a Bitmap): no random-access seeks, and no
- * manual Image/native-buffer reads (that path SIGSEGV'd on the S23). If codec setup
- * fails, we fall back to MediaMetadataRetriever.getFrameAtTime(OPTION_CLOSEST) in a
- * single ordered sweep. Seg runs on the frame of each whole second; every step-th
- * frame gets the lens crop + cls.
+ * manual Image/native-buffer reads (that path SIGSEGV'd on the S23). Seg runs on the
+ * frame of each whole second; every step-th frame gets the lens crop + cls.
  *
  * Rotation: portrait phone videos are coded landscape with METADATA_KEY_VIDEO_ROTATION
  * = 90; we apply it COUNTER-CLOCKWISE (90 deg CCW on the S23) with Matrix.postRotate
@@ -252,26 +250,6 @@ class VideoActivity : AppCompatActivity() {
         }
     }
 
-    /** Fallback: random access through MediaMetadataRetriever (one getFrameAtTime per frame,
-     *  monotonically increasing timestamps -- a single ordered sweep instead of the old two).
-     *  OPTION_CLOSEST gives the true frame at each time (CLOSEST_SYNC would crawl at ~1 fps). */
-    private inner class RetrieverFrameSource(
-        private val retriever: MediaMetadataRetriever,
-        private val fps: Float
-    ) : FrameSource {
-        private var index = 0
-        override var eof = false
-            private set
-        override fun nextFrame(wanted: Boolean): Bitmap? {
-            if (eof) return null
-            val raw = retriever.getFrameAtTime((index * 1_000_000L / fps).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
-            index++
-            if (raw == null) { eof = true; return null }
-            return raw
-        }
-        override fun close() {}
-    }
-
     private fun processVideo(uri: Uri) {
         runOnUiThread {
             setBusy(true)
@@ -340,14 +318,9 @@ class VideoActivity : AppCompatActivity() {
                 val segKAt = HashMap<Int, Int>()
                 for (k in 0 until nSec) segKAt[(k * fps).roundToInt()] = k
 
-                // single sequential decode pass; retriever random access only as fallback
-                var sourceName = "codec"
-                val src: FrameSource = try {
-                    CodecFrameSource(uri)
-                } catch (t: Throwable) {
-                    sourceName = "retriever(fallback: ${t.javaClass.simpleName})"
-                    RetrieverFrameSource(retriever, fps)
-                }
+                // single sequential decode pass -- the only frame source; if codec setup
+                // fails, the outer catch shows the error on screen
+                val src: FrameSource = CodecFrameSource(uri)
 
                 // ---- one ordered pass: seg on each whole-second frame, lens crop + cls on every step-th ----
                 val probHalf = ArrayList<FloatArray>() // per-second prob masks, halfH*halfW, in order of k
@@ -460,7 +433,7 @@ class VideoActivity : AppCompatActivity() {
                 val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
                 val summary = sums.entries.joinToString("\n") { (lbl, s) ->
                     "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
-                } + "\nfps=$fps  rotation=$rotation  source=$sourceName  processed=$procCount/$frameIndex (step=$step)  seconds=$segCount/$nSec  frameErrors=$frameErrors" +
+                } + "\nfps=$fps  rotation=$rotation  processed=$procCount/$frameIndex (step=$step)  seconds=$segCount/$nSec  frameErrors=$frameErrors" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
