@@ -4,7 +4,7 @@
     <string name="mode_frame">Single frame</string>
     <string name="mode_video">Single video</string>
     <string name="pick_photo">Pick fundus photo</string>
-    <string name="pick_video">Pick video (mp4, first 30 s)</string>
+    <string name="pick_video">Pick video (mp4, whole clip)</string>
     <string name="replay">Replay video</string>
     <string name="running">Running seg + cls on CPU…</string>
     <string name="ready">Models loaded. Pick a frame or a video.</string>

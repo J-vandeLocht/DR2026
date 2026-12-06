@@ -26,7 +26,7 @@ import org.opencv.imgproc.Imgproc
 import kotlin.math.roundToInt
 
 /**
- * Single-video page (first MAX_VIDEO_SECONDS seconds, original fps):
+ * Single-video page (whole video, kept frames capped at MAX_FRAMES, original fps):
  *   top card    : original video + seg mask overlay (morphs every frame)
  *   middle card : LENS-cropped video (ellipse lens crop per frame, original fps)
  *   bottom card : informative-only clip (lens crops with cls prob >= 0.5, original fps)
@@ -176,7 +176,7 @@ class VideoActivity : AppCompatActivity() {
                 var workH = fh / 2 // working resolution for masks/crops
                 val dispW = DISP_W
                 var dispH = (fh * dispW / fw.toDouble()).roundToInt()
-                val nSec = ((durMs / 1000) + 1).toInt().coerceIn(1, MAX_VIDEO_SECONDS)
+                val nSec = ((durMs / 1000) + 1).toInt().coerceAtLeast(1) // whole video, no 30 s cap
                 var nFrames = (nSec * fps).toInt()
                 val step = if (nFrames > MAX_FRAMES) (nFrames + MAX_FRAMES - 1) / MAX_FRAMES else 1
                 if (step > 1) nFrames = (nFrames + step - 1) / step
@@ -184,8 +184,11 @@ class VideoActivity : AppCompatActivity() {
                 val sums = mutableMapOf<String, Long>()
                 val counts = mutableMapOf<String, Int>()
 
-                val probWork = ArrayList<FloatArray>() // per second k: workH*workW prob mask
-                val probDisp = ArrayList<FloatArray>() // per second k: dispH*dispW, for the overlay
+                // rolling work-res prob masks (only p_{k-1} and p_k are ever needed during
+                // the single pass -- storing one per second would OOM on long videos)
+                var probPrev: FloatArray? = null
+                var probCurr: FloatArray? = null
+                val probDisp = ArrayList<FloatArray>() // per second k: dispH*dispW, kept for overlay/replay
                 val origDisp = ArrayList<Bitmap>()     // display-res original frames (kept ones)
                 val lensCrops = ArrayList<Bitmap>()    // CROP_DISP x CROP_DISP lens crops (kept ones)
                 val clsProbs = ArrayList<Float>()
@@ -250,7 +253,9 @@ class VideoActivity : AppCompatActivity() {
                                             Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
                                             val dp = FloatArray(dispH * dispW)
                                             dpMat.get(0, 0, dp)
-                                            while (probWork.size <= k) { probWork.add(pf.copyOf()); probDisp.add(dp.copyOf()) }
+                                            while (probDisp.size <= k) probDisp.add(dp.copyOf())
+                                            probPrev = probCurr ?: pf
+                                            probCurr = pf
                                             nextSegK = k + 1
                                             acc("seg postproc->masks", sums, counts, t)
                                             runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
@@ -265,10 +270,9 @@ class VideoActivity : AppCompatActivity() {
 
                                             // backward-blended per-frame mask: m = (1-a)*p_{k-1} + a*p_k
                                             t = System.nanoTime()
-                                            val km1 = (k - 1).coerceAtLeast(0)
                                             val a = (tSec - k).toFloat().coerceIn(0f, 1f)
-                                            val p0 = probWork[km1]
-                                            val p1 = probWork[k.coerceAtMost(probWork.size - 1)]
+                                            val p1 = probCurr ?: FloatArray(workH * workW)
+                                            val p0 = probPrev ?: p1
                                             val interp = FloatArray(workH * workW)
                                             for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
                                             acc("mask interp", sums, counts, t)
@@ -346,35 +350,35 @@ class VideoActivity : AppCompatActivity() {
             fun byteAt(buf: java.nio.ByteBuffer, idx: Int): Byte =
                 if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
 
-            val yuv = ByteArray(w * h + w * (h / 2)) // fits NV12 and I420 (1.5*w*h)
+            val yuv = ByteArray(w * h + w * (h / 2)) // fits NV21 and I420 (1.5*w*h)
+            // Y plane (bulk fast path when tightly packed)
+            if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
+                yBuf.position(0); yBuf.get(yuv, 0, w * h)
+            } else {
+                for (row in 0 until h) for (col in 0 until w)
+                    yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
+            }
+            val cOff = w * h
             val convCode: Int
             if (uP.pixelStride == 2 && vP.pixelStride == 2) {
-                convCode = Imgproc.COLOR_YUV2BGR_NV12 // Y rows, then interleaved VU rows (w bytes each)
-                if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
-                    yBuf.position(0); yBuf.get(yuv, 0, w * h)
-                } else {
-                    for (row in 0 until h) for (col in 0 until w)
-                        yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
-                }
-                val cOff = w * h
-                if (uP.rowStride == w && uBuf.limit() >= cOff + w * (h / 2)) {
-                    uBuf.position(0); uBuf.get(yuv, cOff, w * (h / 2))
-                } else {
-                    for (row in 0 until h / 2) for (col in 0 until w)
-                        yuv[cOff + row * w + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
+                // semi-planar (NV12 or NV21, device-dependent byte order!): NEVER raw-copy
+                // the chroma buffer assuming one order -- that swaps U/V and gives green /
+                // purple frames. Read U and V from their OWN plane buffers via their strides
+                // and write NV21 (U,V interleaved) explicitly.
+                convCode = Imgproc.COLOR_YUV2BGR_NV21
+                val cw = w / 2
+                for (row in 0 until h / 2) {
+                    for (j in 0 until cw) {
+                        yuv[cOff + row * w + 2 * j] = byteAt(uBuf, row * uP.rowStride + j * uP.pixelStride)
+                        yuv[cOff + row * w + 2 * j + 1] = byteAt(vBuf, row * vP.rowStride + j * vP.pixelStride)
+                    }
                 }
             } else {
                 convCode = Imgproc.COLOR_YUV2BGR_I420 // Y, then U (w/2 x h/2), then V
                 val cw = w / 2; val ch = h / 2
-                if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
-                    yBuf.position(0); yBuf.get(yuv, 0, w * h)
-                } else {
-                    for (row in 0 until h) for (col in 0 until w)
-                        yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
-                }
                 for (row in 0 until ch) for (col in 0 until cw) {
-                    yuv[w * h + row * cw + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
-                    yuv[w * h + cw * ch + row * cw + col] = byteAt(vBuf, row * vP.rowStride + col * vP.pixelStride)
+                    yuv[cOff + row * cw + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
+                    yuv[cOff + cw * ch + row * cw + col] = byteAt(vBuf, row * vP.rowStride + col * vP.pixelStride)
                 }
             }
             val yuvMat = Mat(h + h / 2, w, CvType.CV_8UC1)
@@ -460,8 +464,8 @@ class VideoActivity : AppCompatActivity() {
     }
 
     private companion object {
-        const val MAX_VIDEO_SECONDS = 30 // only the first 30 s of a video are processed
-        const val MAX_FRAMES = 1200      // safety cap on kept frame count (memory)
+        const val MAX_FRAMES = 1200      // safety cap on kept frame count (memory); longer
+                                         // videos are sub-sampled via step, not truncated
         const val DISP_W = 144           // display width for the three playback videos
         const val CROP_DISP = 128        // stored lens-crop size per frame
     }
