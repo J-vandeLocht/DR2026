@@ -101,7 +101,9 @@ directory from a freshly pulled clone (see Step 1).
    - *Single video*: tap **"Pick video"** → choose an mp4. The whole clip is processed
      (kept frames capped at 1200 — longer videos are sub-sampled, not truncated):
      the mp4 is decoded **once in a single forward pass with a hardware `MediaCodec`**
-     (per-frame `getFrameAtTime` seeking was ~77 % of the runtime on the S23), seg runs
+     (per-frame `getFrameAtTime` seeking was ~77 % of the runtime on the S23), rendered
+     into an RGBA `ImageReader` and rotated per `KEY_ROTATION` (portrait videos are coded
+     landscape), seg runs
      once per second, every frame gets a backward-interpolated **ellipse lens crop** +
      cls. Three synced videos play at the original fps: original + mask overlay,
      lens-cropped, and informative-only lens crops. **Replay** re-plays the result.

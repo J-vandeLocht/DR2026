@@ -1,7 +1,9 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
+import android.graphics.PixelFormat
 import android.media.Image
+import android.media.ImageReader
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -34,8 +36,11 @@ import kotlin.math.roundToInt
  * The mp4 is decoded ONCE, sequentially, with a hardware MediaCodec (single pass,
  * no per-frame seeking): MediaMetadataRetriever.getFrameAtTime(OPTION_CLOSEST) costs
  * ~320 ms/frame on the S23 because every call re-decodes from the previous keyframe
- * (measured: 77 % of total processing time). From the decoded stream we take the 1/s
- * seg frames and every step-th playback frame.
+ * (measured: 77 % of total processing time). Frames are rendered into an RGBA_8888
+ * ImageReader (the framework does YUV->RGBA; manual plane reads are device-dependent and
+ * gave swapped chroma on the S23) and rotated by KEY_ROTATION so portrait videos are
+ * upright. From the decoded stream we take the 1/s seg frames and every step-th
+ * playback frame.
  *
  * seg runs once per second; per frame the mask is blended BACKWARD between the
  * per-second prob masks m(t) = (1-a)*p_{k-1} + a*p_k (the next second's mask does not
@@ -137,6 +142,7 @@ class VideoActivity : AppCompatActivity() {
             var codec: MediaCodec? = null
             var extractor: MediaExtractor? = null
             var assetFd: android.content.res.AssetFileDescriptor? = null
+            var imageReader: ImageReader? = null
             try {
                 // metadata only (no frame extraction -- that is what was slow)
                 val retriever = MediaMetadataRetriever()
@@ -164,18 +170,33 @@ class VideoActivity : AppCompatActivity() {
                 val format = fmt0 ?: throw IllegalStateException("no video track in file")
                 ext.selectTrack(track)
                 val mime = format.getString(MediaFormat.KEY_MIME)!!
-                var fw = format.getInteger(MediaFormat.KEY_WIDTH)
-                var fh = format.getInteger(MediaFormat.KEY_HEIGHT)
+                // coded dims + rotation. Portrait phone videos are usually coded LANDSCAPE
+                // with KEY_ROTATION=90 -- ignoring it showed the video sideways and fed the
+                // sideways frame to the seg model (worse masks).
+                var cw = format.getInteger(MediaFormat.KEY_WIDTH)
+                var ch = format.getInteger(MediaFormat.KEY_HEIGHT)
+                var rotation = if (format.containsKey(MediaFormat.KEY_ROTATION)) format.getInteger(MediaFormat.KEY_ROTATION) else 0
+                var fw = 0; var fh = 0      // DISPLAY dims (after rotation)
+                var workW = 0; var workH = 0 // working resolution for masks/crops
+                val dispW = DISP_W
+                var dispH = 0
+                fun applyDims() {
+                    fw = if (rotation == 90 || rotation == 270) ch else cw
+                    fh = if (rotation == 90 || rotation == 270) cw else ch
+                    workW = fw / 2; workH = fh / 2
+                    dispH = (fh * dispW / fw.toDouble()).roundToInt()
+                }
+                applyDims()
 
                 val dec = MediaCodec.createDecoderByType(mime)
                 codec = dec
-                dec.configure(format, null, null, 0) // no surface: we read output Images
+                // Output to an RGBA_8888 ImageReader surface: the framework does the
+                // YUV->RGBA conversion itself (manual plane reads gave swapped chroma /
+                // blue-purple frames on the S23, NV12-vs-NV21 order is device-dependent).
+                val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 4)
+                imageReader = reader
+                dec.configure(format, reader.surface, null, 0)
                 dec.start()
-
-                var workW = fw / 2
-                var workH = fh / 2 // working resolution for masks/crops
-                val dispW = DISP_W
-                var dispH = (fh * dispW / fw.toDouble()).roundToInt()
                 val nSec = ((durMs / 1000) + 1).toInt().coerceAtLeast(1) // whole video, no 30 s cap
                 var nFrames = (nSec * fps).toInt()
                 val step = if (nFrames > MAX_FRAMES) (nFrames + MAX_FRAMES - 1) / MAX_FRAMES else 1
@@ -221,10 +242,10 @@ class VideoActivity : AppCompatActivity() {
                         outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
                             val of = dec.outputFormat
                             if (of.containsKey(MediaFormat.KEY_WIDTH) && of.containsKey(MediaFormat.KEY_HEIGHT)) {
-                                fw = of.getInteger(MediaFormat.KEY_WIDTH)
-                                fh = of.getInteger(MediaFormat.KEY_HEIGHT)
-                                workW = fw / 2; workH = fh / 2
-                                dispH = (fh * dispW / fw.toDouble()).roundToInt()
+                                cw = of.getInteger(MediaFormat.KEY_WIDTH)
+                                ch = of.getInteger(MediaFormat.KEY_HEIGHT)
+                                if (of.containsKey(MediaFormat.KEY_ROTATION)) rotation = of.getInteger(MediaFormat.KEY_ROTATION)
+                                applyDims()
                             }
                         }
                         outIdx >= 0 -> {
@@ -235,9 +256,9 @@ class VideoActivity : AppCompatActivity() {
                                 val keep = decodedIdx % step == 0 && origDisp.size < MAX_FRAMES
                                 if (needSeg || keep) {
                                     var t = System.nanoTime()
-                                    val image = dec.getOutputImage(outIdx)
-                                    val bgrFull = image?.let { imageToBgr(it, fw, fh) }
-                                    acc("decode frame + YUV->BGR", sums, counts, t)
+                                    val image = reader.acquireNextImage()
+                                    val bgrFull = image?.let { imageToBgr(it, cw, ch, rotation) }
+                                    acc("decode frame + RGBA->BGR", sums, counts, t)
                                     if (bgrFull != null) {
                                         val work = Mat()
                                         Imgproc.resize(bgrFull, work, Size(workW.toDouble(), workH.toDouble()))
@@ -301,7 +322,7 @@ class VideoActivity : AppCompatActivity() {
                                 }
                                 decodedIdx++
                             }
-                            dec.releaseOutputBuffer(outIdx, false)
+                            dec.releaseOutputBuffer(outIdx, true) // render into the ImageReader surface
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                         }
                     }
@@ -332,60 +353,47 @@ class VideoActivity : AppCompatActivity() {
                 try { codec?.stop(); codec?.release() } catch (_: Exception) {}
                 try { extractor?.release() } catch (_: Exception) {}
                 try { assetFd?.close() } catch (_: Exception) {}
+                try { imageReader?.close() } catch (_: Exception) {}
             }
         }.start()
     }
 
-    /** Codec output Image (YUV 4:2:0, NV12 semi-planar or I420 planar) -> BGR Mat at full res.
-     *  Plane buffers are read with ABSOLUTE gets: on some devices (S23) the plane buffer's
-     *  position/limit are not 0..size, so remaining()-based copies overrun by a byte
+    /** ImageReader RGBA_8888 Image (single plane, pixelStride 4) -> BGR Mat, rotated by
+     *  [rotation] degrees clockwise (KEY_ROTATION) so portrait videos come out upright.
+     *  Plane buffer is read with ABSOLUTE gets clamped to limit(): on some devices (S23)
+     *  the buffer position/limit are not 0..size, so remaining()-based copies overrun
      *  ("src.length=1036799 srcPos=1034880" ArrayIndexOutOfBounds). Bulk copy is only used
-     *  when the buffer is tightly packed (rowStride==w, pixelStride==1, limit>=w*h). */
-    private fun imageToBgr(image: Image, w: Int, h: Int): Mat {
+     *  when the buffer is tightly packed. Returns a Mat of the DISPLAY dims (w/h swapped
+     *  for 90/270). */
+    private fun imageToBgr(image: Image, w: Int, h: Int, rotation: Int): Mat {
         try {
-            val planes = image.planes
-            val yP = planes[0]; val uP = planes[1]; val vP = planes[2]
-            val yBuf = yP.buffer; val uBuf = uP.buffer; val vBuf = vP.buffer
+            val plane = image.planes[0]
+            val buf = plane.buffer
+            fun byteAt(idx: Int): Byte = if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
 
-            fun byteAt(buf: java.nio.ByteBuffer, idx: Int): Byte =
-                if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
-
-            val yuv = ByteArray(w * h + w * (h / 2)) // fits NV21 and I420 (1.5*w*h)
-            // Y plane (bulk fast path when tightly packed)
-            if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
-                yBuf.position(0); yBuf.get(yuv, 0, w * h)
+            val rgba = ByteArray(w * h * 4)
+            if (plane.rowStride == w * 4 && plane.pixelStride == 4 && buf.limit() >= w * h * 4) {
+                buf.position(0); buf.get(rgba, 0, w * h * 4)
             } else {
-                for (row in 0 until h) for (col in 0 until w)
-                    yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
-            }
-            val cOff = w * h
-            val convCode: Int
-            if (uP.pixelStride == 2 && vP.pixelStride == 2) {
-                // semi-planar (NV12 or NV21, device-dependent byte order!): NEVER raw-copy
-                // the chroma buffer assuming one order -- that swaps U/V and gives green /
-                // purple frames. Read U and V from their OWN plane buffers via their strides
-                // and write NV21 (U,V interleaved) explicitly.
-                convCode = Imgproc.COLOR_YUV2BGR_NV21
-                val cw = w / 2
-                for (row in 0 until h / 2) {
-                    for (j in 0 until cw) {
-                        yuv[cOff + row * w + 2 * j] = byteAt(uBuf, row * uP.rowStride + j * uP.pixelStride)
-                        yuv[cOff + row * w + 2 * j + 1] = byteAt(vBuf, row * vP.rowStride + j * vP.pixelStride)
-                    }
-                }
-            } else {
-                convCode = Imgproc.COLOR_YUV2BGR_I420 // Y, then U (w/2 x h/2), then V
-                val cw = w / 2; val ch = h / 2
-                for (row in 0 until ch) for (col in 0 until cw) {
-                    yuv[cOff + row * cw + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
-                    yuv[cOff + cw * ch + row * cw + col] = byteAt(vBuf, row * vP.rowStride + col * vP.pixelStride)
+                for (row in 0 until h) for (col in 0 until w) {
+                    val off = row * plane.rowStride + col * plane.pixelStride
+                    val i = (row * w + col) * 4
+                    rgba[i] = byteAt(off)
+                    rgba[i + 1] = byteAt(off + 1)
+                    rgba[i + 2] = byteAt(off + 2)
+                    rgba[i + 3] = byteAt(off + 3)
                 }
             }
-            val yuvMat = Mat(h + h / 2, w, CvType.CV_8UC1)
-            yuvMat.put(0, 0, yuv)
+            val rgbaMat = Mat(h, w, CvType.CV_8UC4)
+            rgbaMat.put(0, 0, rgba)
             val bgr = Mat()
-            Imgproc.cvtColor(yuvMat, bgr, convCode)
-            return bgr
+            Imgproc.cvtColor(rgbaMat, bgr, Imgproc.COLOR_RGBA2BGR)
+            return when (rotation) {
+                90 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_90_CLOCKWISE); r }
+                180 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_180); r }
+                270 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_90_COUNTERCLOCKWISE); r }
+                else -> bgr
+            }
         } finally {
             image.close()
         }
