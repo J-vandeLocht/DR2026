@@ -136,6 +136,7 @@ class VideoActivity : AppCompatActivity() {
             val wall0 = System.nanoTime()
             var codec: MediaCodec? = null
             var extractor: MediaExtractor? = null
+            var assetFd: android.content.res.AssetFileDescriptor? = null
             try {
                 // metadata only (no frame extraction -- that is what was slow)
                 val retriever = MediaMetadataRetriever()
@@ -147,7 +148,12 @@ class VideoActivity : AppCompatActivity() {
 
                 val ext = MediaExtractor()
                 extractor = ext
-                ext.setDataSource(this, uri)
+                // MediaExtractor has NO setDataSource(Context, Uri) overload (only
+                // MediaMetadataRetriever has it) -> open the content URI ourselves
+                val afd = contentResolver.openAssetFileDescriptor(uri, "r")
+                    ?: throw IllegalStateException("cannot open $uri")
+                assetFd = afd
+                ext.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
                 var track = -1
                 var fmt0: MediaFormat? = null
                 for (i in 0 until ext.trackCount) {
@@ -321,6 +327,7 @@ class VideoActivity : AppCompatActivity() {
             } finally {
                 try { codec?.stop(); codec?.release() } catch (_: Exception) {}
                 try { extractor?.release() } catch (_: Exception) {}
+                try { assetFd?.close() } catch (_: Exception) {}
             }
         }.start()
     }
