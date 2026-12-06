@@ -225,26 +225,31 @@ class VideoActivity : AppCompatActivity() {
 
         override fun nextFrame(wanted: Boolean): Bitmap? {
             if (eof) return null
-            if (!sawInputEos) {
-                val inIdx = codec.dequeueInputBuffer(10_000)
-                if (inIdx >= 0) {
-                    val buf = codec.getInputBuffer(inIdx)!!
-                    val size = extractor.readSampleData(buf, 0)
-                    if (size < 0) {
-                        codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                        sawInputEos = true
-                    } else {
-                        codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
-                        extractor.advance()
+            var idle = 0
+            while (true) {
+                // feed input INSIDE the loop: decoders often need several input buffers
+                // before the first output frame -- feeding only once per call deadlocks
+                if (!sawInputEos) {
+                    val inIdx = codec.dequeueInputBuffer(10_000)
+                    if (inIdx >= 0) {
+                        val buf = codec.getInputBuffer(inIdx)!!
+                        val size = extractor.readSampleData(buf, 0)
+                        if (size < 0) {
+                            codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            sawInputEos = true
+                        } else {
+                            codec.queueInputBuffer(inIdx, 0, size, extractor.sampleTime, 0)
+                            extractor.advance()
+                        }
                     }
                 }
-            }
-            while (true) {
                 val outIdx = codec.dequeueOutputBuffer(info, 10_000)
                 if (outIdx == MediaCodec.INFO_TRY_AGAIN_LATER) {
-                    if (sawInputEos && ++idleAfterInputEos > 500) { eof = true; return null } // ~5 s stuck: give up
+                    // hard stall guard (~10 s without any output): never hang forever
+                    if (++idle > 1000 || (sawInputEos && ++idleAfterInputEos > 500)) { eof = true; return null }
                     continue
                 }
+                idle = 0
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue
                 if (outIdx < 0) continue
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) eof = true
