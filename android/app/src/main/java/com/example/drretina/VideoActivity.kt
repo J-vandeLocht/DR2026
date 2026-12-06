@@ -1,9 +1,6 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
-import android.graphics.Matrix
-import android.media.MediaExtractor
-import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -38,9 +35,8 @@ import kotlin.math.roundToInt
  * OPTION_CLOSEST is used so we get the true frame at each timestamp (CLOSEST_SYNC
  * would return the nearest keyframe ~1/s and the video would crawl at ~1 fps).
  *
- * Rotation: portrait phone videos are coded landscape with METADATA_KEY_VIDEO_ROTATION
- * = 90; we apply it COUNTER-CLOCKWISE (90 deg CCW on the S23) with Matrix.postRotate
- * so the video shows upright and the seg model sees upright frames.
+ * Orientation: the videos are always horizontal (landscape) -- we use them exactly as
+ * decoded, no rotation is applied.
  *
  * Between seconds the per-second prob masks are interpolated linearly per frame:
  * m(t) = (1-a)*p_k + a*p_{k+1}, and the lens crop of every processed frame is taken
@@ -131,16 +127,6 @@ class VideoActivity : AppCompatActivity() {
         counts[label] = (counts[label] ?: 0) + 1
     }
 
-    /** Apply METADATA_KEY_VIDEO_ROTATION counter-clockwise: portrait S23 videos are coded
-     *  landscape with KEY_ROTATION = 90, and they need 90 deg CCW (postRotate(270)) to be
-     *  upright. postRotate takes clockwise degrees, so negate the metadata value. */
-    private fun rotateIfNeeded(b: Bitmap, rotation: Int): Bitmap {
-        if (rotation == 0) return b
-        val m = Matrix()
-        m.postRotate(((360 - rotation) % 360).toFloat())
-        return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
-    }
-
     private fun processVideo(uri: Uri) {
         runOnUiThread {
             setBusy(true)
@@ -156,37 +142,11 @@ class VideoActivity : AppCompatActivity() {
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
                 val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
-                // Rotation: prefer the video track's KEY_ROTATION (read via MediaExtractor,
-                // metadata only -- no frame decoding); fall back to the retriever's
-                // METADATA_KEY_VIDEO_ROTATION. Some Samsung files only carry it in the track.
-                var rotation = -1
-                try {
-                    val ext = MediaExtractor()
-                    val afd = contentResolver.openAssetFileDescriptor(uri, "r")
-                    if (afd != null) {
-                        ext.setDataSource(afd.fileDescriptor, afd.startOffset, afd.length)
-                        for (i in 0 until ext.trackCount) {
-                            val f = ext.getTrackFormat(i)
-                            val m = f.getString(MediaFormat.KEY_MIME)
-                            if (m != null && m.startsWith("video/") && f.containsKey(MediaFormat.KEY_ROTATION)) {
-                                rotation = f.getInteger(MediaFormat.KEY_ROTATION)
-                                break
-                            }
-                        }
-                        ext.release()
-                        afd.close()
-                    }
-                } catch (_: Exception) {}
-                if (rotation < 0) {
-                    rotation = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                        ?.toIntOrNull() ?: 0
-                }
-                rotation = ((rotation % 360) + 360) % 360
+                // Orientation: videos are always horizontal -- use the decoded frames as-is
+                // (no rotation, KEY_ROTATION metadata deliberately ignored).
                 val probe = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                val cfw = probe?.width ?: 1080   // coded (unrotated) dims
-                val cfh = probe?.height ?: 1920
-                val fw = if (rotation == 90 || rotation == 270) cfh else cfw // display dims
-                val fh = if (rotation == 90 || rotation == 270) cfw else cfh
+                val fw = probe?.width ?: 1920   // frame dims as decoded (horizontal)
+                val fh = probe?.height ?: 1080
                 val workW = fw / 2
                 val workH = fh / 2 // working resolution for masks/crops
                 val halfW = workW / 2
@@ -217,7 +177,7 @@ class VideoActivity : AppCompatActivity() {
                             probDisp.add(FloatArray(dispH * dispW))
                             continue
                         }
-                        val frame = rotateIfNeeded(raw, rotation)
+                        val frame = raw
                         val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
                         val bgr = pipeline.bitmapToBgr(work)
                         t = System.nanoTime()
@@ -254,7 +214,7 @@ class VideoActivity : AppCompatActivity() {
                         val raw = retriever.getFrameAtTime((tSec * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
                         acc("extract frame", sums, counts, t)
                         if (raw == null) continue
-                        val frame = rotateIfNeeded(raw, rotation)
+                        val frame = raw
                         origDisp.add(Bitmap.createScaledBitmap(frame, dispW, dispH, true))
                         val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
                         val bgrWork = pipeline.bitmapToBgr(work)
@@ -305,7 +265,7 @@ class VideoActivity : AppCompatActivity() {
                 val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
                 val summary = sums.entries.joinToString("\n") { (lbl, s) ->
                     "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
-                } + "\nfps=$fps  rotation=$rotation  processed=$nFrames/$nTotal (step=$step)  seconds=$nSec  frameErrors=$frameErrors" +
+                } + "\nfps=$fps  processed=$nFrames/$nTotal (step=$step)  seconds=$nSec  frameErrors=$frameErrors" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
