@@ -39,8 +39,8 @@ import kotlin.math.roundToInt
  * would return the nearest keyframe ~1/s and the video would crawl at ~1 fps).
  *
  * Rotation: portrait phone videos are coded landscape with METADATA_KEY_VIDEO_ROTATION
- * = 90; we apply it with Matrix.postRotate so the video shows upright and the seg
- * model sees upright frames.
+ * = 90; we apply it COUNTER-CLOCKWISE (90 deg CCW on the S23) with Matrix.postRotate
+ * so the video shows upright and the seg model sees upright frames.
  *
  * Between seconds the per-second prob masks are interpolated linearly per frame:
  * m(t) = (1-a)*p_k + a*p_{k+1}, and the lens crop of every processed frame is taken
@@ -131,11 +131,13 @@ class VideoActivity : AppCompatActivity() {
         counts[label] = (counts[label] ?: 0) + 1
     }
 
-    /** Apply METADATA_KEY_VIDEO_ROTATION (portrait videos are coded landscape). */
+    /** Apply METADATA_KEY_VIDEO_ROTATION counter-clockwise: portrait S23 videos are coded
+     *  landscape with KEY_ROTATION = 90, and they need 90 deg CCW (postRotate(270)) to be
+     *  upright. postRotate takes clockwise degrees, so negate the metadata value. */
     private fun rotateIfNeeded(b: Bitmap, rotation: Int): Bitmap {
         if (rotation == 0) return b
         val m = Matrix()
-        m.postRotate(rotation.toFloat())
+        m.postRotate(((360 - rotation) % 360).toFloat())
         return Bitmap.createBitmap(b, 0, 0, b.width, b.height, m, true)
     }
 
