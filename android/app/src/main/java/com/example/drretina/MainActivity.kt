@@ -9,7 +9,7 @@ import com.google.android.material.button.MaterialButton
 /**
  * Menu screen. Two pages:
  *   [Single frame] -> FrameActivity  (pick a photo, seg + lens crop + cls once)
- *   [Single video] -> VideoActivity  (first 30 s of an mp4, seg 1/s, replayable)
+ *   [Single video] -> VideoActivity  (whole mp4, seg once per second, replayable)
  */
 class MainActivity : AppCompatActivity() {
 

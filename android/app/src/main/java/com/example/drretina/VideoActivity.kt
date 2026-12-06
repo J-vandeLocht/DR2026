@@ -18,6 +18,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
@@ -277,15 +278,21 @@ class VideoActivity : AppCompatActivity() {
                         probMat.release()
                         acc("lens fit (CC+ellipse) per frame", sums, counts, t)
                         t = System.nanoTime()
+                        val hasLens = Core.countNonZero(mask) > 0
                         val cropBgr = pipeline.cropFromMask(bgrWork, mask)
                         mask.release()
                         lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
                         acc("lens crop per frame", sums, counts, t)
 
+                        // no lens in this frame: black crop, prob 0 (never informative) -- same as the
+                        // server pipeline, which leaves maskless frames at prob 0
                         t = System.nanoTime()
-                        val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
+                        val p = if (hasLens) {
+                            val q = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
+                            acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
+                            q
+                        } else 0f
                         cropBgr.release()
-                        acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
                         clsProbs.add(p)
                         if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
                         if (i % 15 == 0) runOnUiThread { txtResult.text = getString(R.string.processing_video, i + 1, nFrames) }
