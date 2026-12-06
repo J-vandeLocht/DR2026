@@ -21,6 +21,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
@@ -388,10 +389,11 @@ class VideoActivity : AppCompatActivity() {
             rgbaMat.put(0, 0, rgba)
             val bgr = Mat()
             Imgproc.cvtColor(rgbaMat, bgr, Imgproc.COLOR_RGBA2BGR)
+            // Java bindings: rotation is Core.rotate + Core.ROTATE_* (Imgproc.rotate is Python-only)
             return when (rotation) {
-                90 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_90_CLOCKWISE); r }
-                180 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_180); r }
-                270 -> { val r = Mat(); Imgproc.rotate(bgr, r, Imgproc.ROTATE_90_COUNTERCLOCKWISE); r }
+                90 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_90_CLOCKWISE); r }
+                180 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_180); r }
+                270 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_90_COUNTERCLOCKWISE); r }
                 else -> bgr
             }
         } finally {
