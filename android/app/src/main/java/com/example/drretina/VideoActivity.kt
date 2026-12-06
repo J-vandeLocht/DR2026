@@ -260,7 +260,7 @@ class VideoActivity : AppCompatActivity() {
                                   try {
                                     var t = System.nanoTime()
                                     val image = reader.acquireNextImage()
-                                    val bgrFull = image?.let { imageToBgr(it, cw, ch, rotation) }
+                                    val bgrFull = image?.let { imageToBgr(it, rotation) }
                                     acc("decode frame + RGBA->BGR", sums, counts, t)
                                     if (bgrFull != null) {
                                         val work = Mat()
@@ -383,8 +383,13 @@ class VideoActivity : AppCompatActivity() {
      *  ("src.length=1036799 srcPos=1034880" ArrayIndexOutOfBounds). Bulk copy is only used
      *  when the buffer is tightly packed. Returns a Mat of the DISPLAY dims (w/h swapped
      *  for 90/270). */
-    private fun imageToBgr(image: Image, w: Int, h: Int, rotation: Int): Mat {
+    private fun imageToBgr(image: Image, rotation: Int): Mat {
         try {
+            // IMPORTANT: use the Image's OWN dims, not the container KEY_WIDTH/HEIGHT --
+            // the delivered frame can be smaller (crop rect); reading w*h*4 based on the
+            // container dims overreads the plane buffer -> SIGSEGV in native code
+            val w = image.width
+            val h = image.height
             val plane = image.planes[0]
             val buf = plane.buffer
             fun byteAt(idx: Int): Byte = if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
