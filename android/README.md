@@ -98,9 +98,11 @@ directory from a freshly pulled clone (see Step 1).
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
      the ellipse lens mask overlay, the lens crop, on-device timings, and the
      informative-frame probability.
-   - *Single video*: tap **"Pick video"** → choose an mp4. The first 30 s are processed
-     (seg once per second, per-frame interpolated **ellipse lens crops**, cls on every
-     frame). Three synced videos play at the original fps: original + mask overlay,
+   - *Single video*: tap **"Pick video"** → choose an mp4. The first 30 s are processed:
+     the mp4 is decoded **once in a single forward pass with a hardware `MediaCodec`**
+     (per-frame `getFrameAtTime` seeking was ~77 % of the runtime on the S23), seg runs
+     once per second, every frame gets a backward-interpolated **ellipse lens crop** +
+     cls. Three synced videos play at the original fps: original + mask overlay,
      lens-cropped, and informative-only lens crops. **Replay** re-plays the result.
 
 ## Troubleshooting

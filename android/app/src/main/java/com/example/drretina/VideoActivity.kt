@@ -1,6 +1,10 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
+import android.media.Image
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -23,17 +27,23 @@ import kotlin.math.roundToInt
 
 /**
  * Single-video page (first MAX_VIDEO_SECONDS seconds, original fps):
- *   top card    : original video + interpolated seg mask overlay
+ *   top card    : original video + seg mask overlay (morphs every frame)
  *   middle card : LENS-cropped video (ellipse lens crop per frame, original fps)
  *   bottom card : informative-only clip (lens crops with cls prob >= 0.5, original fps)
  *
- * seg runs once per second; between seconds the per-second prob masks are
- * interpolated linearly per frame: m(t) = (1-a)*mask_k + a*mask_{k+1}, and the
- * lens crop of every frame is taken from that interpolated mask
- * (thr 0.5 -> largest CC -> fitEllipse -> square crop, same as the frame page).
+ * The mp4 is decoded ONCE, sequentially, with a hardware MediaCodec (single pass,
+ * no per-frame seeking): MediaMetadataRetriever.getFrameAtTime(OPTION_CLOSEST) costs
+ * ~320 ms/frame on the S23 because every call re-decodes from the previous keyframe
+ * (measured: 77 % of total processing time). From the decoded stream we take the 1/s
+ * seg frames and every step-th playback frame.
  *
- * The processed result is kept and can be replayed any number of times with
- * the Replay button.
+ * seg runs once per second; per frame the mask is blended BACKWARD between the
+ * per-second prob masks m(t) = (1-a)*p_{k-1} + a*p_k (the next second's mask does not
+ * exist yet during a single forward pass), then thr 0.5 -> largest CC -> fitEllipse
+ * -> square lens crop -> cls. The playback overlay uses the same blend, so the crop
+ * video and the overlay stay in sync.
+ *
+ * The processed result is kept and can be replayed any number of times (Replay button).
  */
 class VideoActivity : AppCompatActivity() {
 
@@ -57,9 +67,10 @@ class VideoActivity : AppCompatActivity() {
     private data class VideoResult(
         val origDisp: List<Bitmap>,      // display-res original frames
         val probDisp: List<FloatArray>,  // per-second prob masks at display res (for the overlay)
-        val lensCrops: List<Bitmap>,     // CROP_DISP x CROP_DISP lens crop per frame
+        val lensCrops: List<Bitmap>,     // CROP_DISP x CROP_DISP lens crop per kept frame
         val infoIdx: List<Int>,          // indices of informative frames (cls >= 0.5)
         val fps: Float,
+        val step: Int,                   // kept every step-th decoded frame
         val summary: String
     )
 
@@ -123,19 +134,42 @@ class VideoActivity : AppCompatActivity() {
         }
         Thread {
             val wall0 = System.nanoTime()
+            var codec: MediaCodec? = null
+            var extractor: MediaExtractor? = null
             try {
+                // metadata only (no frame extraction -- that is what was slow)
                 val retriever = MediaMetadataRetriever()
                 retriever.setDataSource(this, uri)
                 val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
                 val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
-                val probe = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                val fw = probe?.width ?: 1080
-                val fh = probe?.height ?: 1920
-                val workW = fw / 2
-                val workH = fh / 2 // working resolution for masks/crops
+                retriever.release()
+
+                val ext = MediaExtractor()
+                extractor = ext
+                ext.setDataSource(this, uri)
+                var track = -1
+                var fmt0: MediaFormat? = null
+                for (i in 0 until ext.trackCount) {
+                    val f = ext.getTrackFormat(i)
+                    val m = f.getString(MediaFormat.KEY_MIME)
+                    if (m != null && m.startsWith("video/")) { track = i; fmt0 = f; break }
+                }
+                val format = fmt0 ?: throw IllegalStateException("no video track in file")
+                ext.selectTrack(track)
+                val mime = format.getString(MediaFormat.KEY_MIME)!!
+                var fw = format.getInteger(MediaFormat.KEY_WIDTH)
+                var fh = format.getInteger(MediaFormat.KEY_HEIGHT)
+
+                val dec = MediaCodec.createDecoderByType(mime)
+                codec = dec
+                dec.configure(format, null, null, 0) // no surface: we read output Images
+                dec.start()
+
+                var workW = fw / 2
+                var workH = fh / 2 // working resolution for masks/crops
                 val dispW = DISP_W
-                val dispH = (fh * dispW / fw.toDouble()).roundToInt()
+                var dispH = (fh * dispW / fw.toDouble()).roundToInt()
                 val nSec = ((durMs / 1000) + 1).toInt().coerceIn(1, MAX_VIDEO_SECONDS)
                 var nFrames = (nSec * fps).toInt()
                 val step = if (nFrames > MAX_FRAMES) (nFrames + MAX_FRAMES - 1) / MAX_FRAMES else 1
@@ -144,95 +178,138 @@ class VideoActivity : AppCompatActivity() {
                 val sums = mutableMapOf<String, Long>()
                 val counts = mutableMapOf<String, Int>()
 
-                // ---- phase 1: seg once per second -> per-second prob masks ----
-                val probWork = ArrayList<FloatArray>() // [nSec] workH*workW, prob in the working frame
-                val probDisp = ArrayList<FloatArray>() // [nSec] dispH*dispW, for the overlay
-                for (k in 0 until nSec) {
-                    var t = System.nanoTime()
-                    // OPTION_CLOSEST (not CLOSEST_SYNC): we want the actual frame at second k,
-                    // not the nearest keyframe (keyframes are ~1 s apart on phone videos)
-                    val frame = retriever.getFrameAtTime(k * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                    acc("sample seg frame (1/s)", sums, counts, t)
-                    if (frame == null) {
-                        probWork.add(FloatArray(workH * workW))
-                        probDisp.add(FloatArray(dispH * dispW))
-                        continue
-                    }
-                    val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
-                    val bgr = pipeline.bitmapToBgr(work)
-                    t = System.nanoTime()
-                    val frameProb = pipeline.segProbMat(bgr) // pad + ONNX + prob back at work res
-                    acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
-                    val pf = FloatArray(workH * workW)
-                    frameProb.get(0, 0, pf)
-                    probWork.add(pf)
-                    t = System.nanoTime()
-                    val dpMat = Mat()
-                    Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
-                    val dp = FloatArray(dispH * dispW)
-                    dpMat.get(0, 0, dp)
-                    probDisp.add(dp)
-                    acc("seg postproc->masks", sums, counts, t)
-                    runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
-                }
-
-                // ---- phase 2: every original frame -> interpolated LENS crop + cls ----
-                val origDisp = ArrayList<Bitmap>() // display-res original frames
-                val lensCrops = ArrayList<Bitmap>() // CROP_DISP x CROP_DISP lens crops
+                val probWork = ArrayList<FloatArray>() // per second k: workH*workW prob mask
+                val probDisp = ArrayList<FloatArray>() // per second k: dispH*dispW, for the overlay
+                val origDisp = ArrayList<Bitmap>()     // display-res original frames (kept ones)
+                val lensCrops = ArrayList<Bitmap>()    // CROP_DISP x CROP_DISP lens crops (kept ones)
                 val clsProbs = ArrayList<Float>()
-                val infoIdx = ArrayList<Int>()     // indices of informative frames (cls >= 0.5)
-                for (i in 0 until nFrames) {
-                    val tSec = i * step / fps
-                    var t = System.nanoTime()
-                    // OPTION_CLOSEST: decode the true frame at tSec. CLOSEST_SYNC would return
-                    // the nearest keyframe (~1/s), making the video itself run at ~1 fps
-                    // while only the interpolated mask overlay moved at the original fps.
-                    val frame = retriever.getFrameAtTime((tSec * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
-                    acc("extract frame", sums, counts, t)
-                    if (frame == null) continue
-                    origDisp.add(Bitmap.createScaledBitmap(frame, dispW, dispH, true))
-                    val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
-                    val bgrWork = pipeline.bitmapToBgr(work)
+                val infoIdx = ArrayList<Int>()         // indices of informative frames (cls >= 0.5)
 
-                    // interpolate the per-second prob masks: m = (1-a)*p_k + a*p_{k+1}
-                    t = System.nanoTime()
-                    val k = tSec.toInt().coerceAtMost(nSec - 1)
-                    val k1 = (k + 1).coerceAtMost(nSec - 1)
-                    val a = (tSec - k).toFloat().coerceIn(0f, 1f)
-                    val p0 = probWork[k]; val p1 = probWork[k1]
-                    val interp = FloatArray(workH * workW)
-                    for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
-                    acc("mask interp", sums, counts, t)
+                // ---- single forward decode pass ----
+                val info = MediaCodec.BufferInfo()
+                var inputDone = false
+                var outputDone = false
+                var decodedIdx = 0
+                var nextSegK = 0
+                while (!outputDone) {
+                    if (!inputDone) {
+                        val inIdx = dec.dequeueInputBuffer(10_000)
+                        if (inIdx >= 0) {
+                            val buf = dec.getInputBuffer(inIdx)!!
+                            val size = ext.readSampleData(buf, 0)
+                            if (size < 0) {
+                                dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                inputDone = true
+                            } else {
+                                dec.queueInputBuffer(inIdx, 0, size, ext.sampleTime, 0)
+                                ext.advance()
+                            }
+                        }
+                    }
+                    val outIdx = dec.dequeueOutputBuffer(info, 10_000)
+                    when {
+                        outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {}
+                        outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                            val of = dec.outputFormat
+                            if (of.containsKey(MediaFormat.KEY_WIDTH) && of.containsKey(MediaFormat.KEY_HEIGHT)) {
+                                fw = of.getInteger(MediaFormat.KEY_WIDTH)
+                                fh = of.getInteger(MediaFormat.KEY_HEIGHT)
+                                workW = fw / 2; workH = fh / 2
+                                dispH = (fh * dispW / fw.toDouble()).roundToInt()
+                            }
+                        }
+                        outIdx >= 0 -> {
+                            if (info.size > 0) {
+                                val tSec = info.presentationTimeUs / 1_000_000.0
+                                val k = tSec.toInt().coerceIn(0, nSec - 1)
+                                val needSeg = k >= nextSegK && nextSegK < nSec
+                                val keep = decodedIdx % step == 0 && origDisp.size < MAX_FRAMES
+                                if (needSeg || keep) {
+                                    var t = System.nanoTime()
+                                    val image = dec.getOutputImage(outIdx)
+                                    val bgrFull = image?.let { imageToBgr(it, fw, fh) }
+                                    acc("decode frame + YUV->BGR", sums, counts, t)
+                                    if (bgrFull != null) {
+                                        val work = Mat()
+                                        Imgproc.resize(bgrFull, work, Size(workW.toDouble(), workH.toDouble()))
 
-                    // lens (ellipse) mask of the interpolated frame -> square lens crop
-                    t = System.nanoTime()
-                    val probMat = Mat(workH, workW, CvType.CV_32FC1)
-                    probMat.put(0, 0, interp)
-                    val mask = pipeline.ellipseMaskFromProb(probMat) // thr 0.5 -> largest CC -> fitEllipse
-                    acc("lens fit (CC+ellipse) per frame", sums, counts, t)
-                    t = System.nanoTime()
-                    val cropBgr = pipeline.cropFromMask(bgrWork, mask)
-                    lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
-                    acc("lens crop per frame", sums, counts, t)
+                                        if (needSeg) {
+                                            t = System.nanoTime()
+                                            val frameProb = pipeline.segProbMat(work) // pad + ONNX + prob at work res
+                                            acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
+                                            val pf = FloatArray(workH * workW)
+                                            frameProb.get(0, 0, pf)
+                                            t = System.nanoTime()
+                                            val dpMat = Mat()
+                                            Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
+                                            val dp = FloatArray(dispH * dispW)
+                                            dpMat.get(0, 0, dp)
+                                            while (probWork.size <= k) { probWork.add(pf.copyOf()); probDisp.add(dp.copyOf()) }
+                                            nextSegK = k + 1
+                                            acc("seg postproc->masks", sums, counts, t)
+                                            runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
+                                        }
 
-                    t = System.nanoTime()
-                    val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
-                    acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
-                    clsProbs.add(p)
-                    if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
-                    if (i % 30 == 0) runOnUiThread { txtResult.text = getString(R.string.processing_video, i + 1, nFrames) }
+                                        if (keep) {
+                                            t = System.nanoTime()
+                                            val disp = Mat()
+                                            Imgproc.resize(bgrFull, disp, Size(dispW.toDouble(), dispH.toDouble()))
+                                            origDisp.add(pipeline.bgrToBitmap(disp))
+                                            acc("scale to display", sums, counts, t)
+
+                                            // backward-blended per-frame mask: m = (1-a)*p_{k-1} + a*p_k
+                                            t = System.nanoTime()
+                                            val km1 = (k - 1).coerceAtLeast(0)
+                                            val a = (tSec - k).toFloat().coerceIn(0f, 1f)
+                                            val p0 = probWork[km1]
+                                            val p1 = probWork[k.coerceAtMost(probWork.size - 1)]
+                                            val interp = FloatArray(workH * workW)
+                                            for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
+                                            acc("mask interp", sums, counts, t)
+
+                                            t = System.nanoTime()
+                                            val probMat = Mat(workH, workW, CvType.CV_32FC1)
+                                            probMat.put(0, 0, interp)
+                                            val mask = pipeline.ellipseMaskFromProb(probMat) // thr 0.5 -> largest CC -> fitEllipse
+                                            acc("lens fit (CC+ellipse) per frame", sums, counts, t)
+
+                                            t = System.nanoTime()
+                                            val cropBgr = pipeline.cropFromMask(work, mask)
+                                            lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
+                                            acc("lens crop per frame", sums, counts, t)
+
+                                            t = System.nanoTime()
+                                            val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
+                                            acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
+                                            clsProbs.add(p)
+                                            if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
+                                            if (origDisp.size % 30 == 0) {
+                                                runOnUiThread { txtResult.text = getString(R.string.processing_video, origDisp.size, nFrames) }
+                                            }
+                                        }
+                                    }
+                                }
+                                decodedIdx++
+                            }
+                            dec.releaseOutputBuffer(outIdx, false)
+                            if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
+                        }
+                    }
                 }
-                retriever.release()
+                dec.stop(); dec.release(); codec = null
+                ext.release(); extractor = null
+
                 val wallMs = (System.nanoTime() - wall0) / 1_000_000
+                val nKept = origDisp.size
                 val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
                 val summary = sums.entries.joinToString("\n") { (lbl, s) ->
                     "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
-                } + "\nfps=$fps  frames=$nFrames  seconds=$nSec" +
+                } + "\nfps=$fps  decoded=$decodedIdx  kept=$nKept  seconds=$nSec  step=$step" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
                     "\nprocessing total:  $wallMs ms"
-                val result = VideoResult(origDisp, probDisp, lensCrops, infoIdx, fps, summary)
+                val result = VideoResult(origDisp, probDisp, lensCrops, infoIdx, fps, step, summary)
                 lastResult = result
                 playVideo(result)
             } catch (e: Exception) {
@@ -241,8 +318,58 @@ class VideoActivity : AppCompatActivity() {
                     txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
                     txtResult.text = "Error: ${e.message}"
                 }
+            } finally {
+                try { codec?.stop(); codec?.release() } catch (_: Exception) {}
+                try { extractor?.release() } catch (_: Exception) {}
             }
         }.start()
+    }
+
+    /** Codec output Image (YUV 4:2:0, NV12 semi-planar or I420 planar) -> BGR Mat at full res. */
+    private fun imageToBgr(image: Image, w: Int, h: Int): Mat {
+        try {
+            val planes = image.planes
+            val yP = planes[0]; val uP = planes[1]; val vP = planes[2]
+            val yBytes = ByteArray(yP.buffer.remaining()); yP.buffer.get(yBytes)
+            val uBytes = ByteArray(uP.buffer.remaining()); uP.buffer.get(uBytes)
+            val vBytes = ByteArray(vP.buffer.remaining()); vP.buffer.get(vBytes)
+
+            val yuv: ByteArray
+            val convCode: Int
+            if (uP.pixelStride == 2 && vP.pixelStride == 2) {
+                // NV12 semi-planar: Y rows, then interleaved VU rows (w bytes each)
+                yuv = ByteArray(w * h + w * (h / 2))
+                for (row in 0 until h) {
+                    if (yP.rowStride == w && yP.pixelStride == 1) System.arraycopy(yBytes, row * w, yuv, row * w, w)
+                    else for (col in 0 until w) yuv[row * w + col] = yBytes[row * yP.rowStride + col * yP.pixelStride]
+                }
+                for (row in 0 until h / 2) {
+                    if (uP.rowStride == w) System.arraycopy(uBytes, row * w, yuv, w * h + row * w, w)
+                    else for (col in 0 until w) yuv[w * h + row * w + col] = uBytes[row * uP.rowStride + col * uP.pixelStride]
+                }
+                convCode = Imgproc.COLOR_YUV2BGR_NV12
+            } else {
+                // I420 planar: Y, then U (w/2 x h/2), then V
+                val cw = w / 2; val ch = h / 2
+                yuv = ByteArray(w * h + 2 * cw * ch)
+                for (row in 0 until h) {
+                    if (yP.rowStride == w && yP.pixelStride == 1) System.arraycopy(yBytes, row * w, yuv, row * w, w)
+                    else for (col in 0 until w) yuv[row * w + col] = yBytes[row * yP.rowStride + col * yP.pixelStride]
+                }
+                for (row in 0 until ch) for (col in 0 until cw) {
+                    yuv[w * h + row * cw + col] = uBytes[row * uP.rowStride + col * uP.pixelStride]
+                    yuv[w * h + cw * ch + row * cw + col] = vBytes[row * vP.rowStride + col * vP.pixelStride]
+                }
+                convCode = Imgproc.COLOR_YUV2BGR_I420
+            }
+            val yuvMat = Mat(h + h / 2, w, CvType.CV_8UC1)
+            yuvMat.put(0, 0, yuv)
+            val bgr = Mat()
+            Imgproc.cvtColor(yuvMat, bgr, convCode)
+            return bgr
+        } finally {
+            image.close()
+        }
     }
 
     // ---------------------------------------------------------------- playback (replayable)
@@ -255,6 +382,8 @@ class VideoActivity : AppCompatActivity() {
         val probDisp = res.probDisp
         val nSec = probDisp.size
         val fps = res.fps
+        val step = res.step
+        val delayMs = (1000L * step / fps).toLong().coerceAtLeast(1L)
         val dispW = origDisp[0].width
         val dispH = origDisp[0].height
         val overlayBitmap = Bitmap.createBitmap(dispW, dispH, Bitmap.Config.ARGB_8888)
@@ -271,11 +400,11 @@ class VideoActivity : AppCompatActivity() {
             val runnable = object : Runnable {
                 override fun run() {
                     val i = tick
-                    val tSec = i.toDouble() / fps
-                    val k = tSec.toInt().coerceAtMost(nSec - 1)
-                    val k1 = (k + 1).coerceAtMost(nSec - 1)
+                    val tSec = i * step / fps
+                    val k = tSec.toInt().coerceIn(0, nSec - 1)
+                    val km1 = (k - 1).coerceAtLeast(0) // same backward blend as the per-frame crops
                     val a = (tSec - k).toFloat().coerceIn(0f, 1f)
-                    val p0 = probDisp[k]; val p1 = probDisp[k1]
+                    val p0 = probDisp[km1]; val p1 = probDisp[k]
                     origDisp[i].getPixels(outPx, 0, dispW, 0, 0, dispW, dispH)
                     for (j in outPx.indices) {
                         val m = ((1 - a) * p0[j] + a * p1[j]).coerceIn(0f, 1f)
@@ -294,7 +423,7 @@ class VideoActivity : AppCompatActivity() {
                     while (infoPtr < res.infoIdx.size && res.infoIdx[infoPtr] <= i) infoPtr++
                     if (infoPtr > 0) imgVideoInfo.setImageBitmap(res.lensCrops[res.infoIdx[infoPtr - 1]])
                     tick++
-                    if (tick < nFrames) handler.postDelayed(this, (1000L / fps).toLong())
+                    if (tick < nFrames) handler.postDelayed(this, delayMs)
                     else {
                         playing = false
                         playRunnable = null
@@ -317,7 +446,7 @@ class VideoActivity : AppCompatActivity() {
 
     private companion object {
         const val MAX_VIDEO_SECONDS = 30 // only the first 30 s of a video are processed
-        const val MAX_FRAMES = 1200      // safety cap on frame count (memory)
+        const val MAX_FRAMES = 1200      // safety cap on kept frame count (memory)
         const val DISP_W = 144           // display width for the three playback videos
         const val CROP_DISP = 128        // stored lens-crop size per frame
     }
