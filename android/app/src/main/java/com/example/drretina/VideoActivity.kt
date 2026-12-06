@@ -1,9 +1,12 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.ImageFormat
 import android.graphics.Matrix
-import android.graphics.PixelCopy
-import android.graphics.SurfaceTexture
+import android.graphics.Rect
+import android.graphics.YuvImage
+import android.media.Image
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -11,9 +14,7 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
-import android.os.HandlerThread
 import android.os.Looper
-import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -28,8 +29,7 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
+import java.io.ByteArrayOutputStream
 import kotlin.math.roundToInt
 
 /**
@@ -40,9 +40,10 @@ import kotlin.math.roundToInt
  *   bottom card : informative-only clip (lens crops with cls prob >= 0.5)
  *
  * Frames come from ONE sequential hardware decode pass (MediaExtractor + MediaCodec ->
- * Surface(SurfaceTexture) -> PixelCopy into a Bitmap): no random-access seeks, and no
- * manual Image/native-buffer reads (that path SIGSEGV'd on the S23). Seg runs on the
- * frame of each whole second; every step-th frame gets the lens crop + cls.
+ * output Image -> YuvImage -> JPEG -> Bitmap): no random-access seeks, and no manual
+ * Image-plane reads (that path SIGSEGV'd on the S23; YuvImage does the conversion in
+ * the framework). Seg runs on the frame of each whole second; every step-th frame gets
+ * the lens crop + cls.
  *
  * Rotation: portrait phone videos are coded landscape with METADATA_KEY_VIDEO_ROTATION
  * = 90; we apply it COUNTER-CLOCKWISE (90 deg CCW on the S23) with Matrix.postRotate
@@ -157,20 +158,16 @@ class VideoActivity : AppCompatActivity() {
         fun close()
     }
 
-    /** Sequential hardware decode: MediaExtractor + MediaCodec -> Surface(SurfaceTexture) ->
-     *  PixelCopy into a Bitmap. One front-to-back pass, no random-access seeks. Image planes
-     *  are never touched (that path SIGSEGV'd on the S23); PixelCopy does the copy inside
-     *  the framework. */
+    /** Sequential hardware decode: MediaExtractor + MediaCodec with NO output surface ->
+     *  getOutputImage -> YuvImage (NV21) -> JPEG -> Bitmap. One front-to-back pass, no
+     *  random-access seeks. Image plane buffers are never read manually (that path
+     *  SIGSEGV'd on the S23); YuvImage does the plane conversion inside the framework.
+     *  (android.graphics.PixelCopy would be the modern alternative, but it does not
+     *  resolve in this project setup, so it is deliberately not used.) */
     private inner class CodecFrameSource(uri: Uri) : FrameSource {
         private val extractor = MediaExtractor()
-        private val st = SurfaceTexture(0) // offscreen; only used as a Surface for the codec
-        private val surface = Surface(st)
-        private val pcThread = HandlerThread("pixelcopy").apply { start() }
-        private val pcHandler = Handler(pcThread.looper)
         private val info = MediaCodec.BufferInfo()
         private val codec: MediaCodec
-        private val codedW: Int
-        private val codedH: Int
         private var sawInputEos = false
         private var idleAfterInputEos = 0
         override var eof = false
@@ -188,16 +185,27 @@ class VideoActivity : AppCompatActivity() {
                     if (m != null && m.startsWith("video/")) { fmt = f; extractor.selectTrack(i); break }
                 }
                 if (fmt == null) throw IllegalStateException("no video track in $uri")
-                codedW = fmt.getInteger(MediaFormat.KEY_WIDTH)
-                codedH = fmt.getInteger(MediaFormat.KEY_HEIGHT)
-                st.setDefaultBufferSize(codedW, codedH)
                 val c = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
-                c.configure(fmt, surface, null, 0)
+                c.configure(fmt, null, null, 0) // no surface: frames come out as Images
                 c.start()
                 codec = c
             } finally {
                 afd.close()
             }
+        }
+
+        /** Codec output Image -> Bitmap via the framework's YuvImage (NV21) + JPEG roundtrip.
+         *  Uses the Image's OWN dims: the delivered frame can be smaller than the container's
+         *  coded dims (crop rect), and sizing buffers from KEY_WIDTH/KEY_HEIGHT overreads. */
+        private fun imageToBitmap(image: Image): Bitmap? {
+            if (image.format != ImageFormat.YUV_420_888) return null
+            val w = image.width
+            val h = image.height
+            val yuv = YuvImage(image, ImageFormat.NV21, w, h, null)
+            val out = ByteArrayOutputStream(w * h / 2)
+            yuv.compressToJpeg(Rect(0, 0, w, h), 95, out)
+            val bytes = out.toByteArray()
+            return BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
         }
 
         override fun nextFrame(wanted: Boolean): Bitmap? {
@@ -226,17 +234,13 @@ class VideoActivity : AppCompatActivity() {
                 if (outIdx < 0) continue
                 if (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0) eof = true
                 if (!wanted || info.size == 0) {
-                    codec.releaseOutputBuffer(outIdx, false) // discard: never enters the surface queue
+                    codec.releaseOutputBuffer(outIdx, false) // discard the buffer
                     return null
                 }
-                codec.releaseOutputBuffer(outIdx, true) // render into the surface, then copy out
-                val bmp = Bitmap.createBitmap(codedW, codedH, Bitmap.Config.ARGB_8888)
-                val latch = CountDownLatch(1)
-                var ok = false
-                PixelCopy.request(surface, bmp, { r -> ok = r == PixelCopy.SUCCESS; latch.countDown() }, pcHandler)
-                latch.await(2, TimeUnit.SECONDS)
-                if (!ok) bmp.recycle()
-                return if (ok) bmp else null
+                val image = codec.getOutputImage(outIdx)
+                val bmp = try { image?.let { imageToBitmap(it) } } finally { image?.close() }
+                codec.releaseOutputBuffer(outIdx, false)
+                return bmp
             }
         }
 
@@ -244,9 +248,6 @@ class VideoActivity : AppCompatActivity() {
             try { codec.stop() } catch (_: Throwable) {}
             try { codec.release() } catch (_: Throwable) {}
             try { extractor.release() } catch (_: Throwable) {}
-            try { surface.release() } catch (_: Throwable) {}
-            try { st.release() } catch (_: Throwable) {}
-            pcThread.quitSafely()
         }
     }
 
