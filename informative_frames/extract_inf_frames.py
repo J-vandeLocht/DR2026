@@ -119,7 +119,7 @@ def main():
     args = parse_args()
     if Path(args.out_base).resolve() == PROTECTED_OUT_BASE.resolve():
         raise SystemExit(f"--out_base {args.out_base} is the in-use clip dir; write to a new dir instead.")
-    DEVICE = torch.device(f"cuda:{0}" if torch.cuda.is_available() else "cpu")
+    DEVICE = torch.device(f"cuda:{args.gpu_id}" if torch.cuda.is_available() else "cpu")
     torch.backends.cudnn.benchmark = True
 
     VIDEO_DIR = Path(args.video_dir)
@@ -206,6 +206,9 @@ def main():
             continue
         cap = cv2.VideoCapture(str(v_path))
         fps = cap.get(cv2.CAP_PROP_FPS)
+        if not fps or fps <= 0:
+            print(f"{vid_id}: WARNING: invalid fps {fps} reported, falling back to 30.0")
+            fps = 30.0
         total_f = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 
         # PASS 1: Analysis (batched)
@@ -285,16 +288,19 @@ def main():
         if final_sz > 0 and len(informative_idx_set) > 0:
             fourcc = cv2.VideoWriter_fourcc(*'mp4v')
             out = cv2.VideoWriter(str(out_vid_path), fourcc, fps, (final_sz, final_sz))
+            n_written = 0
             for res in frame_results:
-                if res['f'] not in informative_idx_set:
+                if res['f'] not in informative_idx_set or res['mask'] is None:
                     continue
-                if res['mask'] is not None:
-                    masked = cv2.bitwise_and(res['frame'], res['frame'], mask=res['mask'])
-                    cropped = crop_and_pad(masked, res['cx'], res['cy'], final_sz)
-                else:
-                    cropped = np.zeros((final_sz, final_sz, 3), dtype=np.uint8)
+                masked = cv2.bitwise_and(res['frame'], res['frame'], mask=res['mask'])
+                cropped = crop_and_pad(masked, res['cx'], res['cy'], final_sz)
                 out.write(cropped)
+                n_written += 1
             out.release()
+            print(f"{vid_id}: wrote CLEAN_{vid_id}.mp4 ({n_written} frames, canvas {final_sz}x{final_sz})")
+        else:
+            print(f"{vid_id}: WARNING: no informative frame had a valid mask -- "
+                  f"cleaned video NOT written (txt/plot still produced)")
 
         # PASS 3: Txt & Plot
         df_res = pd.DataFrame([{'frame': r['f'], 'prob': r['prob']} for r in frame_results])
