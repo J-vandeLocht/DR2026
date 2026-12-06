@@ -2,7 +2,6 @@ package com.example.drretina
 
 import android.graphics.Bitmap
 import android.graphics.Matrix
-import android.graphics.PixelCopy
 import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaExtractor
@@ -158,6 +157,25 @@ class VideoActivity : AppCompatActivity() {
         fun close()
     }
 
+    /** android.graphics.PixelCopy invoked via REFLECTION: the class is API 24+, and a direct
+     *  reference only compiles when the project's compileSdk >= 24 -- otherwise the build fails
+     *  with "Unresolved reference 'PixelCopy'". Reflection compiles against any android.jar and
+     *  calls the real PixelCopy at runtime on API 24+ devices. */
+    private object PixelCopyCompat {
+        private val cls = Class.forName("android.graphics.PixelCopy")
+        private val listenerCls = Class.forName("android.graphics.PixelCopy\$OnPixelCopyFinishedListener")
+        private val request = cls.getMethod("request",
+            Surface::class.java, Bitmap::class.java, listenerCls, Handler::class.java)
+        val SUCCESS: Int = cls.getField("SUCCESS").getInt(null)
+
+        fun request(source: Surface, dest: Bitmap, handler: Handler, onDone: (Int) -> Unit) {
+            val listener = java.lang.reflect.Proxy.newProxyInstance(
+                listenerCls.classLoader, arrayOf(listenerCls)
+            ) { _, _, args -> onDone((args?.get(0) as? Int) ?: -1); null }
+            request.invoke(null, source, dest, listener, handler)
+        }
+    }
+
     /** Sequential hardware decode: MediaExtractor + MediaCodec -> Surface(SurfaceTexture) ->
      *  PixelCopy into a Bitmap. One front-to-back pass, no random-access seeks. Image planes
      *  are never touched (that path SIGSEGV'd on the S23); PixelCopy does the copy inside
@@ -178,8 +196,7 @@ class VideoActivity : AppCompatActivity() {
             private set
 
         init {
-            // PixelCopy needs API 24+ at runtime; the project compiles against compileSdk = 35
-            // (android/app/build.gradle.kts), where android.graphics.PixelCopy resolves.
+            // PixelCopy (called via reflection) needs API 24+ at runtime
             if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) {
                 throw IllegalStateException("CodecFrameSource needs API 24+ (PixelCopy), device has ${Build.VERSION.SDK_INT}")
             }
@@ -238,9 +255,10 @@ class VideoActivity : AppCompatActivity() {
                 codec.releaseOutputBuffer(outIdx, true) // render into the surface, then copy out
                 val bmp = Bitmap.createBitmap(codedW, codedH, Bitmap.Config.ARGB_8888)
                 val latch = CountDownLatch(1)
-                var ok = false
-                PixelCopy.request(surface, bmp, { r -> ok = r == PixelCopy.SUCCESS; latch.countDown() }, pcHandler)
+                var result = -1
+                PixelCopyCompat.request(surface, bmp, pcHandler) { r -> result = r; latch.countDown() }
                 latch.await(2, TimeUnit.SECONDS)
+                val ok = result == PixelCopyCompat.SUCCESS
                 if (!ok) bmp.recycle()
                 return if (ok) bmp else null
             }
