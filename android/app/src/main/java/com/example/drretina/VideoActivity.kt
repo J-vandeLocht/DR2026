@@ -1,9 +1,8 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
-import android.graphics.PixelFormat
-import android.media.Image
-import android.media.ImageReader
+import android.graphics.PixelCopy
+import android.graphics.SurfaceTexture
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -11,7 +10,9 @@ import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
+import android.view.Surface
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
@@ -26,6 +27,8 @@ import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.roundToInt
 
 /**
@@ -37,11 +40,11 @@ import kotlin.math.roundToInt
  * The mp4 is decoded ONCE, sequentially, with a hardware MediaCodec (single pass,
  * no per-frame seeking): MediaMetadataRetriever.getFrameAtTime(OPTION_CLOSEST) costs
  * ~320 ms/frame on the S23 because every call re-decodes from the previous keyframe
- * (measured: 77 % of total processing time). Frames are rendered into an RGBA_8888
- * ImageReader (the framework does YUV->RGBA; manual plane reads are device-dependent and
- * gave swapped chroma on the S23) and rotated by KEY_ROTATION so portrait videos are
- * upright. From the decoded stream we take the 1/s seg frames and every step-th
- * playback frame.
+ * (measured: 77 % of total processing time). The codec renders into a SurfaceTexture
+ * surface; each needed frame is grabbed with PixelCopy into a Bitmap (a pure native
+ * copy -- reading Image plane buffers directly SIGSEGVs on the S23) and converted to
+ * a BGR Mat via OpenCV Utils. KEY_ROTATION is applied so portrait videos (coded
+ * landscape) come out upright.
  *
  * seg runs once per second; per frame the mask is blended BACKWARD between the
  * per-second prob masks m(t) = (1-a)*p_{k-1} + a*p_k (the next second's mask does not
@@ -143,7 +146,9 @@ class VideoActivity : AppCompatActivity() {
             var codec: MediaCodec? = null
             var extractor: MediaExtractor? = null
             var assetFd: android.content.res.AssetFileDescriptor? = null
-            var imageReader: ImageReader? = null
+            var videoSurface: Surface? = null
+            var surfaceTexture: SurfaceTexture? = null
+            var copyThread: HandlerThread? = null
             try {
                 // metadata only (no frame extraction -- that is what was slow)
                 val retriever = MediaMetadataRetriever()
@@ -191,13 +196,21 @@ class VideoActivity : AppCompatActivity() {
 
                 val dec = MediaCodec.createDecoderByType(mime)
                 codec = dec
-                // Output to an RGBA_8888 ImageReader surface: the framework does the
-                // YUV->RGBA conversion itself (manual plane reads gave swapped chroma /
-                // blue-purple frames on the S23, NV12-vs-NV21 order is device-dependent).
-                val reader = ImageReader.newInstance(cw, ch, PixelFormat.RGBA_8888, 2)
-                imageReader = reader
-                dec.configure(format, reader.surface, null, 0)
+                // Render into a SurfaceTexture surface; grab frames with PixelCopy into a
+                // Bitmap (pure native copy). Reading ImageReader plane buffers directly
+                // SIGSEGV'd on the S23 (Fatal signal 11 in imageToBgr).
+                val st = SurfaceTexture(0)
+                surfaceTexture = st
+                st.setDefaultBufferSize(cw, ch)
+                val surf = Surface(st)
+                videoSurface = surf
+                dec.configure(format, surf, null, 0)
                 dec.start()
+                val ht = HandlerThread("pixelcopy")
+                ht.start()
+                copyThread = ht
+                val pcHandler = Handler(ht.looper)
+
                 val nSec = ((durMs / 1000) + 1).toInt().coerceAtLeast(1) // whole video, no 30 s cap
                 var nFrames = (nSec * fps).toInt()
                 val step = if (nFrames > MAX_FRAMES) (nFrames + MAX_FRAMES - 1) / MAX_FRAMES else 1
@@ -247,6 +260,7 @@ class VideoActivity : AppCompatActivity() {
                                 cw = of.getInteger(MediaFormat.KEY_WIDTH)
                                 ch = of.getInteger(MediaFormat.KEY_HEIGHT)
                                 if (of.containsKey(MediaFormat.KEY_ROTATION)) rotation = of.getInteger(MediaFormat.KEY_ROTATION)
+                                st.setDefaultBufferSize(cw, ch)
                                 applyDims()
                             }
                         }
@@ -256,93 +270,103 @@ class VideoActivity : AppCompatActivity() {
                                 val k = tSec.toInt().coerceIn(0, nSec - 1)
                                 val needSeg = k >= nextSegK && nextSegK < nSec
                                 val keep = decodedIdx % step == 0 && origDisp.size < MAX_FRAMES
+                                // render only the frames we actually use into the surface
+                                dec.releaseOutputBuffer(outIdx, needSeg || keep)
                                 if (needSeg || keep) {
                                   try {
                                     var t = System.nanoTime()
-                                    val image = reader.acquireNextImage()
-                                    val bgrFull = image?.let { imageToBgr(it, rotation) }
-                                    acc("decode frame + RGBA->BGR", sums, counts, t)
-                                    if (bgrFull != null) {
-                                        val work = Mat()
-                                        Imgproc.resize(bgrFull, work, Size(workW.toDouble(), workH.toDouble()))
-
-                                        if (needSeg) {
-                                            t = System.nanoTime()
-                                            val frameProb = pipeline.segProbMat(work) // pad + ONNX + prob at work res
-                                            acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
-                                            val pf = FloatArray(workH * workW)
-                                            frameProb.get(0, 0, pf)
-                                            t = System.nanoTime()
-                                            val dpMat = Mat()
-                                            Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
-                                            val dp = FloatArray(dispH * dispW)
-                                            dpMat.get(0, 0, dp)
-                                            frameProb.release(); dpMat.release() // free native memory per second
-                                            while (probDisp.size <= k) probDisp.add(dp.copyOf())
-                                            probPrev = probCurr ?: pf
-                                            probCurr = pf
-                                            nextSegK = k + 1
-                                            acc("seg postproc->masks", sums, counts, t)
-                                            runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
+                                    // native-safe frame grab: Surface -> Bitmap via PixelCopy
+                                    val bmp = Bitmap.createBitmap(cw, ch, Bitmap.Config.ARGB_8888)
+                                    val latch = CountDownLatch(1)
+                                    PixelCopy.request(surf, bmp, { latch.countDown() }, pcHandler)
+                                    latch.await(5, TimeUnit.SECONDS)
+                                    var bgrFull = pipeline.bitmapToBgr(bmp)
+                                    bmp.recycle()
+                                    if (rotation != 0) {
+                                        val r = Mat()
+                                        when (rotation) {
+                                            90 -> Core.rotate(bgrFull, r, Core.ROTATE_90_CLOCKWISE)
+                                            180 -> Core.rotate(bgrFull, r, Core.ROTATE_180)
+                                            270 -> Core.rotate(bgrFull, r, Core.ROTATE_90_COUNTERCLOCKWISE)
                                         }
-
-                                        if (keep) {
-                                            t = System.nanoTime()
-                                            val disp = Mat()
-                                            Imgproc.resize(bgrFull, disp, Size(dispW.toDouble(), dispH.toDouble()))
-                                            origDisp.add(pipeline.bgrToBitmap(disp))
-                                            disp.release()
-                                            acc("scale to display", sums, counts, t)
-
-                                            // backward-blended per-frame mask: m = (1-a)*p_{k-1} + a*p_k
-                                            t = System.nanoTime()
-                                            val a = (tSec - k).toFloat().coerceIn(0f, 1f)
-                                            val p1 = probCurr ?: FloatArray(workH * workW)
-                                            val p0 = probPrev ?: p1
-                                            val interp = FloatArray(workH * workW)
-                                            for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
-                                            acc("mask interp", sums, counts, t)
-
-                                            t = System.nanoTime()
-                                            val probMat = Mat(workH, workW, CvType.CV_32FC1)
-                                            probMat.put(0, 0, interp)
-                                            val mask = pipeline.ellipseMaskFromProb(probMat) // thr 0.5 -> largest CC -> fitEllipse
-                                            probMat.release()
-                                            acc("lens fit (CC+ellipse) per frame", sums, counts, t)
-
-                                            t = System.nanoTime()
-                                            val cropBgr = pipeline.cropFromMask(work, mask)
-                                            mask.release()
-                                            lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
-                                            acc("lens crop per frame", sums, counts, t)
-
-                                            t = System.nanoTime()
-                                            val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
-                                            cropBgr.release()
-                                            acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
-                                            clsProbs.add(p)
-                                            if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
-                                            if (origDisp.size % 30 == 0) {
-                                                runOnUiThread { txtResult.text = getString(R.string.processing_video, origDisp.size, nFrames) }
-                                            }
-                                        }
-                                        bgrFull.release(); work.release() // free the big per-frame Mats
+                                        bgrFull.release(); bgrFull = r
                                     }
+                                    acc("decode frame + PixelCopy", sums, counts, t)
+
+                                    val work = Mat()
+                                    Imgproc.resize(bgrFull, work, Size(workW.toDouble(), workH.toDouble()))
+
+                                    if (needSeg) {
+                                        t = System.nanoTime()
+                                        val frameProb = pipeline.segProbMat(work) // pad + ONNX + prob at work res
+                                        acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
+                                        val pf = FloatArray(workH * workW)
+                                        frameProb.get(0, 0, pf)
+                                        t = System.nanoTime()
+                                        val dpMat = Mat()
+                                        Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
+                                        val dp = FloatArray(dispH * dispW)
+                                        dpMat.get(0, 0, dp)
+                                        frameProb.release(); dpMat.release() // free native memory per second
+                                        while (probDisp.size <= k) probDisp.add(dp.copyOf())
+                                        probPrev = probCurr ?: pf
+                                        probCurr = pf
+                                        nextSegK = k + 1
+                                        acc("seg postproc->masks", sums, counts, t)
+                                        runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
+                                    }
+
+                                    if (keep) {
+                                        t = System.nanoTime()
+                                        val disp = Mat()
+                                        Imgproc.resize(bgrFull, disp, Size(dispW.toDouble(), dispH.toDouble()))
+                                        origDisp.add(pipeline.bgrToBitmap(disp))
+                                        disp.release()
+                                        acc("scale to display", sums, counts, t)
+
+                                        // backward-blended per-frame mask: m = (1-a)*p_{k-1} + a*p_k
+                                        t = System.nanoTime()
+                                        val a = (tSec - k).toFloat().coerceIn(0f, 1f)
+                                        val p1 = probCurr ?: FloatArray(workH * workW)
+                                        val p0 = probPrev ?: p1
+                                        val interp = FloatArray(workH * workW)
+                                        for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
+                                        acc("mask interp", sums, counts, t)
+
+                                        t = System.nanoTime()
+                                        val probMat = Mat(workH, workW, CvType.CV_32FC1)
+                                        probMat.put(0, 0, interp)
+                                        val mask = pipeline.ellipseMaskFromProb(probMat) // thr 0.5 -> largest CC -> fitEllipse
+                                        probMat.release()
+                                        acc("lens fit (CC+ellipse) per frame", sums, counts, t)
+
+                                        t = System.nanoTime()
+                                        val cropBgr = pipeline.cropFromMask(work, mask)
+                                        mask.release()
+                                        lensCrops.add(Bitmap.createScaledBitmap(pipeline.bgrToBitmap(cropBgr), CROP_DISP, CROP_DISP, true))
+                                        acc("lens crop per frame", sums, counts, t)
+
+                                        t = System.nanoTime()
+                                        val p = pipeline.clsProb(cropBgr) // CLAHE + ONNX @clsSize
+                                        cropBgr.release()
+                                        acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
+                                        clsProbs.add(p)
+                                        if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
+                                        if (origDisp.size % 30 == 0) {
+                                            runOnUiThread { txtResult.text = getString(R.string.processing_video, origDisp.size, nFrames) }
+                                        }
+                                    }
+                                    bgrFull.release(); work.release() // free the big per-frame Mats
                                   } catch (e: Throwable) { frameErrors++ } // one bad frame must not kill the pass
                                 }
                                 decodedIdx++
+                            } else {
+                                dec.releaseOutputBuffer(outIdx, false) // EOS / empty buffer: don't render
                             }
-                            // render only non-empty buffers into the ImageReader surface
-                            // (rendering the zero-size EOS buffer crashes on some devices)
-                            dec.releaseOutputBuffer(outIdx, info.size > 0)
                             if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) outputDone = true
                         }
                     }
                 }
-                // drain any images still queued in the reader before stopping the codec
-                // (stopping with a full ImageReader surface is a known native-crash spot)
-                var drain = reader.acquireLatestImage()
-                while (drain != null) { drain.close(); drain = reader.acquireLatestImage() }
                 dec.stop(); dec.release(); codec = null
                 ext.release(); extractor = null
 
@@ -371,56 +395,11 @@ class VideoActivity : AppCompatActivity() {
                 try { codec?.stop(); codec?.release() } catch (_: Exception) {}
                 try { extractor?.release() } catch (_: Exception) {}
                 try { assetFd?.close() } catch (_: Exception) {}
-                try { imageReader?.close() } catch (_: Exception) {}
+                try { videoSurface?.release() } catch (_: Exception) {}
+                try { surfaceTexture?.release() } catch (_: Exception) {}
+                try { copyThread?.quitSafely() } catch (_: Exception) {}
             }
         }.start()
-    }
-
-    /** ImageReader RGBA_8888 Image (single plane, pixelStride 4) -> BGR Mat, rotated by
-     *  [rotation] degrees clockwise (KEY_ROTATION) so portrait videos come out upright.
-     *  Plane buffer is read with ABSOLUTE gets clamped to limit(): on some devices (S23)
-     *  the buffer position/limit are not 0..size, so remaining()-based copies overrun
-     *  ("src.length=1036799 srcPos=1034880" ArrayIndexOutOfBounds). Bulk copy is only used
-     *  when the buffer is tightly packed. Returns a Mat of the DISPLAY dims (w/h swapped
-     *  for 90/270). */
-    private fun imageToBgr(image: Image, rotation: Int): Mat {
-        try {
-            // IMPORTANT: use the Image's OWN dims, not the container KEY_WIDTH/HEIGHT --
-            // the delivered frame can be smaller (crop rect); reading w*h*4 based on the
-            // container dims overreads the plane buffer -> SIGSEGV in native code
-            val w = image.width
-            val h = image.height
-            val plane = image.planes[0]
-            val buf = plane.buffer
-            fun byteAt(idx: Int): Byte = if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
-
-            val rgba = ByteArray(w * h * 4)
-            if (plane.rowStride == w * 4 && plane.pixelStride == 4 && buf.limit() >= w * h * 4) {
-                buf.position(0); buf.get(rgba, 0, w * h * 4)
-            } else {
-                for (row in 0 until h) for (col in 0 until w) {
-                    val off = row * plane.rowStride + col * plane.pixelStride
-                    val i = (row * w + col) * 4
-                    rgba[i] = byteAt(off)
-                    rgba[i + 1] = byteAt(off + 1)
-                    rgba[i + 2] = byteAt(off + 2)
-                    rgba[i + 3] = byteAt(off + 3)
-                }
-            }
-            val rgbaMat = Mat(h, w, CvType.CV_8UC4)
-            rgbaMat.put(0, 0, rgba)
-            val bgr = Mat()
-            Imgproc.cvtColor(rgbaMat, bgr, Imgproc.COLOR_RGBA2BGR)
-            // Java bindings: rotation is Core.rotate + Core.ROTATE_* (Imgproc.rotate is Python-only)
-            return when (rotation) {
-                90 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_90_CLOCKWISE); r }
-                180 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_180); r }
-                270 -> { val r = Mat(); Core.rotate(bgr, r, Core.ROTATE_90_COUNTERCLOCKWISE); r }
-                else -> bgr
-            }
-        } finally {
-            image.close()
-        }
     }
 
     // ---------------------------------------------------------------- playback (replayable)
