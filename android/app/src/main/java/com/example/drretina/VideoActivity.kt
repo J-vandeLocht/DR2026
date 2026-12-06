@@ -332,42 +332,50 @@ class VideoActivity : AppCompatActivity() {
         }.start()
     }
 
-    /** Codec output Image (YUV 4:2:0, NV12 semi-planar or I420 planar) -> BGR Mat at full res. */
+    /** Codec output Image (YUV 4:2:0, NV12 semi-planar or I420 planar) -> BGR Mat at full res.
+     *  Plane buffers are read with ABSOLUTE gets: on some devices (S23) the plane buffer's
+     *  position/limit are not 0..size, so remaining()-based copies overrun by a byte
+     *  ("src.length=1036799 srcPos=1034880" ArrayIndexOutOfBounds). Bulk copy is only used
+     *  when the buffer is tightly packed (rowStride==w, pixelStride==1, limit>=w*h). */
     private fun imageToBgr(image: Image, w: Int, h: Int): Mat {
         try {
             val planes = image.planes
             val yP = planes[0]; val uP = planes[1]; val vP = planes[2]
-            val yBytes = ByteArray(yP.buffer.remaining()); yP.buffer.get(yBytes)
-            val uBytes = ByteArray(uP.buffer.remaining()); uP.buffer.get(uBytes)
-            val vBytes = ByteArray(vP.buffer.remaining()); vP.buffer.get(vBytes)
+            val yBuf = yP.buffer; val uBuf = uP.buffer; val vBuf = vP.buffer
 
-            val yuv: ByteArray
+            fun byteAt(buf: java.nio.ByteBuffer, idx: Int): Byte =
+                if (idx >= 0 && idx < buf.limit()) buf.get(idx) else 0
+
+            val yuv = ByteArray(w * h + w * (h / 2)) // fits NV12 and I420 (1.5*w*h)
             val convCode: Int
             if (uP.pixelStride == 2 && vP.pixelStride == 2) {
-                // NV12 semi-planar: Y rows, then interleaved VU rows (w bytes each)
-                yuv = ByteArray(w * h + w * (h / 2))
-                for (row in 0 until h) {
-                    if (yP.rowStride == w && yP.pixelStride == 1) System.arraycopy(yBytes, row * w, yuv, row * w, w)
-                    else for (col in 0 until w) yuv[row * w + col] = yBytes[row * yP.rowStride + col * yP.pixelStride]
+                convCode = Imgproc.COLOR_YUV2BGR_NV12 // Y rows, then interleaved VU rows (w bytes each)
+                if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
+                    yBuf.position(0); yBuf.get(yuv, 0, w * h)
+                } else {
+                    for (row in 0 until h) for (col in 0 until w)
+                        yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
                 }
-                for (row in 0 until h / 2) {
-                    if (uP.rowStride == w) System.arraycopy(uBytes, row * w, yuv, w * h + row * w, w)
-                    else for (col in 0 until w) yuv[w * h + row * w + col] = uBytes[row * uP.rowStride + col * uP.pixelStride]
+                val cOff = w * h
+                if (uP.rowStride == w && uBuf.limit() >= cOff + w * (h / 2)) {
+                    uBuf.position(0); uBuf.get(yuv, cOff, w * (h / 2))
+                } else {
+                    for (row in 0 until h / 2) for (col in 0 until w)
+                        yuv[cOff + row * w + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
                 }
-                convCode = Imgproc.COLOR_YUV2BGR_NV12
             } else {
-                // I420 planar: Y, then U (w/2 x h/2), then V
+                convCode = Imgproc.COLOR_YUV2BGR_I420 // Y, then U (w/2 x h/2), then V
                 val cw = w / 2; val ch = h / 2
-                yuv = ByteArray(w * h + 2 * cw * ch)
-                for (row in 0 until h) {
-                    if (yP.rowStride == w && yP.pixelStride == 1) System.arraycopy(yBytes, row * w, yuv, row * w, w)
-                    else for (col in 0 until w) yuv[row * w + col] = yBytes[row * yP.rowStride + col * yP.pixelStride]
+                if (yP.rowStride == w && yP.pixelStride == 1 && yBuf.limit() >= w * h) {
+                    yBuf.position(0); yBuf.get(yuv, 0, w * h)
+                } else {
+                    for (row in 0 until h) for (col in 0 until w)
+                        yuv[row * w + col] = byteAt(yBuf, row * yP.rowStride + col * yP.pixelStride)
                 }
                 for (row in 0 until ch) for (col in 0 until cw) {
-                    yuv[w * h + row * cw + col] = uBytes[row * uP.rowStride + col * uP.pixelStride]
-                    yuv[w * h + cw * ch + row * cw + col] = vBytes[row * vP.rowStride + col * vP.pixelStride]
+                    yuv[w * h + row * cw + col] = byteAt(uBuf, row * uP.rowStride + col * uP.pixelStride)
+                    yuv[w * h + cw * ch + row * cw + col] = byteAt(vBuf, row * vP.rowStride + col * vP.pixelStride)
                 }
-                convCode = Imgproc.COLOR_YUV2BGR_I420
             }
             val yuvMat = Mat(h + h / 2, w, CvType.CV_8UC1)
             yuvMat.put(0, 0, yuv)
