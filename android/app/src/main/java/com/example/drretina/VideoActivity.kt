@@ -222,6 +222,7 @@ class VideoActivity : AppCompatActivity() {
                 var outputDone = false
                 var decodedIdx = 0
                 var nextSegK = 0
+                var frameErrors = 0
                 while (!outputDone) {
                     if (!inputDone) {
                         val inIdx = dec.dequeueInputBuffer(10_000)
@@ -256,6 +257,7 @@ class VideoActivity : AppCompatActivity() {
                                 val needSeg = k >= nextSegK && nextSegK < nSec
                                 val keep = decodedIdx % step == 0 && origDisp.size < MAX_FRAMES
                                 if (needSeg || keep) {
+                                  try {
                                     var t = System.nanoTime()
                                     val image = reader.acquireNextImage()
                                     val bgrFull = image?.let { imageToBgr(it, cw, ch, rotation) }
@@ -326,6 +328,7 @@ class VideoActivity : AppCompatActivity() {
                                         }
                                         bgrFull.release(); work.release() // free the big per-frame Mats
                                     }
+                                  } catch (e: Throwable) { frameErrors++ } // one bad frame must not kill the pass
                                 }
                                 decodedIdx++
                             }
@@ -336,6 +339,10 @@ class VideoActivity : AppCompatActivity() {
                         }
                     }
                 }
+                // drain any images still queued in the reader before stopping the codec
+                // (stopping with a full ImageReader surface is a known native-crash spot)
+                var drain = reader.acquireLatestImage()
+                while (drain != null) { drain.close(); drain = reader.acquireLatestImage() }
                 dec.stop(); dec.release(); codec = null
                 ext.release(); extractor = null
 
@@ -344,7 +351,7 @@ class VideoActivity : AppCompatActivity() {
                 val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
                 val summary = sums.entries.joinToString("\n") { (lbl, s) ->
                     "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
-                } + "\nfps=$fps  decoded=$decodedIdx  kept=$nKept  seconds=$nSec  step=$step" +
+                } + "\nfps=$fps  decoded=$decodedIdx  kept=$nKept  seconds=$nSec  step=$step  frameErrors=$frameErrors" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
