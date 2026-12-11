@@ -27,5 +27,5 @@ best checkpoint.
 python -u -m lens_swap_train.train --fold 0            # all 2 archs x 2 modes, 40 epochs
 python -u -m lens_swap_train.train --fold 0 --epochs 5 # smoke run
 # cluster (A40devel, 1h):
-FOLD=0 EPOCHS=25 BATCH_SIZE=32 K=10 sbatch scripts/lens_swap_train.sh
+FOLD=0 EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 sbatch scripts/lens_swap_train.sh
 ```

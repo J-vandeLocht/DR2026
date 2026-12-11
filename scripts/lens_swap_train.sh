@@ -26,6 +26,7 @@ export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 OUT_DIR=${OUT_DIR:-lens_swap_train/results}
 FOLD=${FOLD:-0}
 EPOCHS=${EPOCHS:-}
+PATIENCE=${PATIENCE:-}
 BATCH_SIZE=${BATCH_SIZE:-}
 LR=${LR:-}
 K=${K:-4}                    # number of lens-size clusters for the swap groups
@@ -34,6 +35,7 @@ NUM_WORKERS=${NUM_WORKERS:-8}
 CMD=(python -u -m lens_swap_train.train --fold "$FOLD" --k "$K" --out_dir "$OUT_DIR"
      --num_workers "$NUM_WORKERS")
 if [ -n "$EPOCHS" ]; then CMD+=(--epochs "$EPOCHS"); fi
+if [ -n "$PATIENCE" ]; then CMD+=(--patience "$PATIENCE"); fi
 if [ -n "$BATCH_SIZE" ]; then CMD+=(--batch_size "$BATCH_SIZE"); fi
 if [ -n "$LR" ]; then CMD+=(--lr "$LR"); fi
 

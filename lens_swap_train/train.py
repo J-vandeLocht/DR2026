@@ -33,6 +33,7 @@ import pandas as pd
 import torch
 import segmentation_models_pytorch as smp
 from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
 
 from cropping.segmentation_pipeline import get_transforms
 from cropping.train_segmentation import load_fold, seed_everything
@@ -87,11 +88,13 @@ def save_augmentation_preview(train_df, img_dir, img_size, out_dir, swap, n=4, s
 
 
 def train_one(arch, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=40,
-              batch_size=4, lr=1e-4, amp=False, num_workers=4, img_size=IMG_SIZE,
-              device=None, seed=42, log=print):
+              batch_size=4, lr=1e-4, patience=3, amp=False, num_workers=4,
+              img_size=IMG_SIZE, device=None, seed=42, log=print):
     """One training run, mirroring cropping.train_segmentation.main per fold:
     same folds, transforms, loss, optimizer, AMP, val micro-IoU and
-    best-val-IoU checkpointing (seg_fold_<fold>.pth + seg_fold_<fold>_log.json)."""
+    best-val-IoU checkpointing (seg_fold_<fold>.pth + seg_fold_<fold>_log.json).
+    On top of cropping: early stopping (patience, 0 disables) and TensorBoard
+    logging under <out_dir>/runs/fold_<fold>/."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     use_amp = amp and device.type == "cuda"
     if device.type == "cuda":
@@ -124,9 +127,11 @@ def train_one(arch, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=40
 
     model_save_path = out_dir / f"seg_fold_{fold}.pth"
     log_path = out_dir / f"seg_fold_{fold}_log.json"
+    writer = SummaryWriter(log_dir=str(out_dir / "runs" / f"fold_{fold}"))
 
     best_iou = -1.0
     best_epoch = -1
+    since_best = 0
     history = []
     for epoch in range(epochs):
         model.train()
@@ -152,13 +157,22 @@ def train_one(arch, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=40
         iou = smp.metrics.iou_score(tp, fp, fn, tn, reduction="micro").item()
         history.append({"epoch": epoch, "train_loss": float(np.mean(train_loss)),
                         "val_iou": iou})
+        writer.add_scalar("train/loss", history[-1]["train_loss"], epoch)
+        writer.add_scalar("val/iou", iou, epoch)
         log(f"Fold {fold} | Epoch {epoch + 1}/{epochs} | "
             f"Train Loss: {history[-1]['train_loss']:.4f} | Val IoU: {iou:.4f}")
 
         if iou > best_iou:
-            best_iou, best_epoch = iou, epoch
+            best_iou, best_epoch, since_best = iou, epoch, 0
             torch.save(model.state_dict(), model_save_path)
+            writer.add_scalar("best/val_iou", best_iou, epoch)
             log(f"   -> New Best IoU! Saved {model_save_path}")
+        else:
+            since_best += 1
+            if patience > 0 and since_best >= patience:
+                log(f"   -> early stopping: val IoU did not improve for {patience} epochs")
+                break
+    writer.close()
 
     with open(log_path, "w") as f:
         json.dump({"fold": fold, "epochs": epochs, "epochs_run": len(history),
@@ -213,6 +227,8 @@ def main(argv=None):
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch_size", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
+    ap.add_argument("--patience", type=int, default=3,
+                    help="Early stopping patience on top of cropping's loop; 0 disables.")
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
@@ -233,8 +249,9 @@ def main(argv=None):
             res = train_one(spec["arch"], args.fold, args.ann_csv, args.splits_csv,
                             args.img_dir, run_dir, swap=(mode == "special"),
                             epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-                            amp=args.amp, num_workers=args.num_workers,
-                            img_size=args.img_size, seed=args.seed)
+                            patience=args.patience, amp=args.amp,
+                            num_workers=args.num_workers, img_size=args.img_size,
+                            seed=args.seed)
             metrics = evaluate_best(spec["arch"], args.fold, args.ann_csv, args.splits_csv,
                                     args.img_dir, res["model"], batch_size=args.batch_size,
                                     num_workers=args.num_workers, img_size=args.img_size)
