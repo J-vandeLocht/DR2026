@@ -8,9 +8,9 @@ FLOPs / latency per frame), and write one row per config to
 to <out_dir>/pareto.csv and an overview plot (performance vs cost, Pareto front
 highlighted) to <out_dir>/overview.png.
 
-    python -u -m monai_preproc.sweep --out_dir results/monai_sweep [--preset arch] \
+    python -u -m monai_preproc.sweep --out_dir monai_preproc/results/monai_sweep [--preset arch] \
         [--grid my_grid.json] [--epochs 40] [--folds 0 1] [--no-train]
-    python -u -m monai_preproc.sweep --plot_only results/monai_sweep/sweep_results.csv
+    python -u -m monai_preproc.sweep --plot_only monai_preproc/results/monai_sweep/sweep_results.csv
 
 The default preset "arch" is a grid search over UNet ("flexunet") vs UNet++
 ("unetpp"), both with ImageNet-pretrained EfficientNet encoders, across
@@ -154,7 +154,7 @@ def run_sweep(grid, out_dir, folds, epochs=None, train=True,
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--out_dir", type=str, default="results/monai_sweep")
+    parser.add_argument("--out_dir", type=str, default="monai_preproc/results/monai_sweep")
     parser.add_argument("--preset", choices=sorted(GRIDS), default="arch",
                         help="Named config grid; 'arch' (default) is the UNet-vs-UNet++ pretrained grid.")
     parser.add_argument("--grid", type=str, default=None, help="JSON file overriding/extending the preset grid.")

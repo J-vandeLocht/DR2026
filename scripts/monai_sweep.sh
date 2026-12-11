@@ -22,7 +22,7 @@
 #        PATIENCE=0 sbatch scripts/monai_sweep.sh             # disable early stopping (default: 3)
 #        PRESET=default sbatch scripts/monai_sweep.sh         # original mixed grid (reference)
 # Re-render pareto.csv + overview.png from an existing CSV without training:
-#        python -u -m monai_preproc.sweep --plot_only results/monai_sweep/sweep_results.csv
+#        python -u -m monai_preproc.sweep --plot_only monai_preproc/results/monai_sweep/sweep_results.csv
 
 set -e
 source ~/.bashrc
@@ -30,7 +30,7 @@ conda activate job_new
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
-OUT_DIR=${OUT_DIR:-results/monai_sweep}
+OUT_DIR=${OUT_DIR:-monai_preproc/results/monai_sweep}
 PRESET=${PRESET:-arch}
 FOLDS=${FOLDS:-"0 1"}          # quick first pass; use FOLDS="0 1 2 3 4" for the final full run
 GRID_JSON=${GRID_JSON:-}

@@ -9,7 +9,7 @@ fitted ellipse parameters (center/radii in pixels) of prediction vs GT -- the
 quantities the ellipse shape-prior loss penalizes.
 
     python -u -m monai_preproc.vis_seg --config flexunet_b0_256 --preset flexunet \
-        --models_root results/monai_sweep/models --out_dir results/monai_sweep/vis \
+        --models_root monai_preproc/results/monai_sweep/models --out_dir monai_preproc/results/monai_sweep/vis \
         --folds 0 1 --n_images 4
 
 Outputs: <out_dir>/<config>_fold<i>_val.png and <config>_fold<i>_val_metrics.csv
@@ -161,9 +161,9 @@ def main(argv=None):
     parser.add_argument("--config", type=str, required=True, help="Grid config name, e.g. unetpp_b1_512.")
     parser.add_argument("--preset", choices=sorted(GRIDS), default="arch")
     parser.add_argument("--grid", type=str, default=None, help="JSON file overriding/extending the preset grid.")
-    parser.add_argument("--models_root", type=str, default="results/monai_sweep/models",
+    parser.add_argument("--models_root", type=str, default="monai_preproc/results/monai_sweep/models",
                         help="Sweep models root; fold checkpoints are read from <models_root>/<config>/seg.")
-    parser.add_argument("--out_dir", type=str, default="results/monai_sweep/vis")
+    parser.add_argument("--out_dir", type=str, default="monai_preproc/results/monai_sweep/vis")
     parser.add_argument("--folds", type=int, nargs="+", default=[0])
     parser.add_argument("--n_images", type=int, default=4, help="Val images shown per fold (evenly spaced).")
     parser.add_argument("--batch_size", type=int, default=8)

@@ -13,7 +13,7 @@ IoU under <out_dir>/vis/.
 
     python -u -m monai_preproc.train --config flexunet_b4_768 --fold 0
     python -u -m monai_preproc.train --stage cls --config cls_b4_512 --fold 0 \
-        --crops_dir results/monai_sweep/crops/unet_b1_768
+        --crops_dir monai_preproc/results/monai_sweep/crops/unet_b1_768
     tensorboard --logdir monai_preproc/models/seg/runs
 """
 
@@ -311,7 +311,7 @@ def main(argv=None):
     parser.add_argument("--info_split_csv", type=str,
                         default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv",
                         help="(cls stage) informative-frame split CSV.")
-    parser.add_argument("--crops_dir", type=str, default="results/monai_sweep/crops",
+    parser.add_argument("--crops_dir", type=str, default="monai_preproc/results/monai_sweep/crops",
                         help="(cls stage) crops dir written by monai_preproc.crop_inf.")
     parser.add_argument("--out_dir", type=str, default="monai_preproc/models/seg")
     args = parser.parse_args(argv)

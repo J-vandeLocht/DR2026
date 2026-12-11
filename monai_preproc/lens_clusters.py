@@ -7,12 +7,12 @@ whether the annotations form natural size groups. This script clusters the
 (radius_x, radius_y) columns and draws a 2D scatter coloured by cluster, plus the
 1D distribution of the mean radius with the cluster ranges.
 
-Outputs (written to --out_dir, default results/lens_clusters):
+Outputs (written to --out_dir, default monai_preproc/results/lens_clusters):
   lens_clusters.png   -- 2D scatter (radius_x vs radius_y) + 1D radius histogram
   lens_clusters.csv   -- per-frame cluster assignment with radii and cluster stats
 
     python -u -m monai_preproc.lens_clusters
-    python -u -m monai_preproc.lens_clusters --k 5 --out_dir results/lens_clusters_k5
+    python -u -m monai_preproc.lens_clusters --k 5 --out_dir monai_preproc/results/lens_clusters_k5
 """
 
 import argparse
@@ -135,7 +135,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--ann-csv", default=DEFAULT_ANN_CSV,
                     help="cropping annotation CSV with radius_x/radius_y columns")
-    ap.add_argument("--out-dir", default="results/lens_clusters")
+    ap.add_argument("--out-dir", default="monai_preproc/results/lens_clusters")
     ap.add_argument("--k", type=int, default=4, help="number of size clusters")
     ap.add_argument("--seed", type=int, default=0, help="k-means seed (reproducibility)")
     args = ap.parse_args()

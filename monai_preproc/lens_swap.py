@@ -20,7 +20,7 @@ same dir the seg stage uses). Frames missing on disk fall back to a synthetic
 fundus-like render of their annotation (dark background, bright disk, vessel
 strokes), so the figure is reproducible without the Paxos data.
 
-Outputs (written to --out_dir, default results/lens_swap):
+Outputs (written to --out_dir, default monai_preproc/results/lens_swap):
   lens_swap.png        -- k rows x (5 x [GT | artificial]) grid
   lens_swap_pairs.csv  -- which frame pairs were swapped, per cluster
 
@@ -229,7 +229,7 @@ def main():
     ap.add_argument("--img-dir", default="cropping/frames_to_annotate_larger",
                     help="dir with the real frames; missing files fall back to "
                          "synthetic renders of their annotation")
-    ap.add_argument("--out-dir", default="results/lens_swap")
+    ap.add_argument("--out-dir", default="monai_preproc/results/lens_swap")
     ap.add_argument("--k", type=int, default=4, help="number of size clusters")
     ap.add_argument("--examples", type=int, default=5, help="pairs per cluster")
     ap.add_argument("--seed", type=int, default=0)

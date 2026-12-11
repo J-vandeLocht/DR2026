@@ -10,8 +10,8 @@ frame at each config's input size (CPU, like extraction), and writes:
                                    largest-CC, ellipse), Pareto front on the CC
                                    series (what extraction actually uses)
 
-    python -u -m monai_preproc.overview --sweep_dir results/monai_sweep_full5
-    # or: SWEEP_DIR=results/monai_sweep_full5 sbatch scripts/monai_overview.sh
+    python -u -m monai_preproc.overview --sweep_dir monai_preproc/results/monai_sweep_full5
+    # or: SWEEP_DIR=monai_preproc/results/monai_sweep_full5 sbatch scripts/monai_overview.sh
 """
 
 import argparse
@@ -156,7 +156,7 @@ def plot_overview(df, out_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sweep_dir", type=str, default="results/monai_sweep_full5")
+    parser.add_argument("--sweep_dir", type=str, default="monai_preproc/results/monai_sweep_full5")
     parser.add_argument("--sweep_csv", type=str, default=None, help="default: <sweep_dir>/sweep_results.csv")
     parser.add_argument("--postproc_csv", type=str, default=None,
                         help="default: <sweep_dir>/sweep_results_postproc.csv (falls back to perf if missing)")

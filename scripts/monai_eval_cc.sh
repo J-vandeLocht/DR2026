@@ -14,7 +14,7 @@
 # + overview_postproc.png (three overlaid bars per config).
 #
 # Usage: sbatch scripts/monai_eval_cc.sh
-#        SWEEP_CSV=results/monai_sweep/sweep_results.csv sbatch scripts/monai_eval_cc.sh
+#        SWEEP_CSV=monai_preproc/results/monai_sweep/sweep_results.csv sbatch scripts/monai_eval_cc.sh
 
 set -e
 source ~/.bashrc
@@ -22,7 +22,7 @@ conda activate job_new
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
-SWEEP_CSV=${SWEEP_CSV:-results/monai_sweep_full5/sweep_results.csv}
+SWEEP_CSV=${SWEEP_CSV:-monai_preproc/results/monai_sweep_full5/sweep_results.csv}
 
 CMD=(python -u -m monai_preproc.eval_cc --sweep_csv "$SWEEP_CSV")
 echo "Running: ${CMD[*]}"

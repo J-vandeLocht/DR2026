@@ -1,7 +1,7 @@
 """Crop the raw informative frames with the CHOSEN seg config (one file, one step).
 
 This file takes the seg checkpoints of the first (seg) grid search as they are saved
-under results/monai_sweep_full5/models/<seg_config>/seg/seg_fold_<i>.pth (+ .json
+under monai_preproc/results/monai_sweep_full5/models/<seg_config>/seg/seg_fold_<i>.pth (+ .json
 sidecars) -- it NEVER (re-)trains the seg model. The seg config is chosen by name
 (--seg_config, default unet_b1_768 = MONAI FlexibleUNet b1 @ 768; any unetpp_* entry
 = smp.UnetPlusPlus works too, the sidecar decides the architecture).
@@ -19,14 +19,14 @@ CONNECTED COMPONENT is kept and an ELLIPSE is fitted on that CC's contour
 falling back to the CC itself); a square crop around the mask's bounding box is
 written to <out_dir>/<label>/<filename> (ImageFolder layout, like
 informative_frames/frames_cropped). Existing crops are skipped, so re-runs are cheap.
-The crops live in their own folder (default results/monai_sweep_cls/crops/<seg_config>/),
+The crops live in their own folder (default monai_preproc/results/monai_sweep_cls/crops/<seg_config>/),
 separate from the seg sweep output; the cls grid search (monai_preproc/sweep_cls.py)
 reads them from there.
 
     python -u -m monai_preproc.crop_inf --seg_config unet_b1_768
     # = python -u -m monai_preproc.crop_inf --seg_config unet_b1_768 \
-    #     --seg_models_root results/monai_sweep_full5/models \
-    #     --out_dir results/monai_sweep_cls/crops/unet_b1_768
+    #     --seg_models_root monai_preproc/results/monai_sweep_full5/models \
+    #     --out_dir monai_preproc/results/monai_sweep_cls/crops/unet_b1_768
 """
 
 import argparse
@@ -134,8 +134,8 @@ def crop_inf_frames(seg_cfg, seg_models_dir, split_csv, input_dir, out_dir,
 
 
 DEFAULT_SEG_CONFIG = "unet_b1_768"
-DEFAULT_SEG_MODELS_ROOT = "results/monai_sweep_full5/models"
-DEFAULT_OUT_DIR = "results/monai_sweep_cls/crops"
+DEFAULT_SEG_MODELS_ROOT = "monai_preproc/results/monai_sweep_full5/models"
+DEFAULT_OUT_DIR = "monai_preproc/results/monai_sweep_cls/crops"
 
 
 def main(argv=None):
