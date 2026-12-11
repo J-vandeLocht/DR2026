@@ -36,10 +36,9 @@ from monai_preproc.configs import ARCH_GRID, PreprocConfig
 from monai_preproc.data import load_seg_fold
 from monai_preproc.models import build_seg_model, load_seg_model, save_checkpoint
 from monai_preproc.train import binary_counts, save_improvement_plot, seed_everything
-from monai_preproc.transforms import (IMAGENET_MEAN, IMAGENET_STD, seg_train_transforms,
-                                      seg_val_transforms)
+from monai_preproc.transforms import IMAGENET_MEAN, IMAGENET_STD, seg_val_transforms
 
-from .data import SwapFundusDataset
+from .data import SwapFundusDataset, swap_train_transforms
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 CONFIGS = {"unet_b0_256": "unet_b0_256", "unetpp_b0_256": "unetpp_b0_256"}
@@ -51,11 +50,11 @@ def save_augmentation_preview(train_df, img_dir, cfg, out_dir, swap, n=4, seed=4
     top row = normal samples, bottom row = lens-swapped samples (special mode
     only), each with its GT mask overlaid in red. Saved under <out_dir>/vis/."""
     s = cfg.seg_img_size
-    ds_plain = SwapFundusDataset(train_df, img_dir, seg_train_transforms(s), swap=False, seed=seed)
+    ds_plain = SwapFundusDataset(train_df, img_dir, swap_train_transforms(s), swap=False, seed=seed)
     idx = np.random.RandomState(seed).choice(len(ds_plain), size=min(n, len(ds_plain)),
                                             replace=False)
     rows = [("normal", ds_plain)] + ([("lens-swap", SwapFundusDataset(
-        train_df, img_dir, seg_train_transforms(s), swap=True, seed=seed))] if swap else [])
+        train_df, img_dir, swap_train_transforms(s), swap=True, seed=seed))] if swap else [])
     fig, axes = plt.subplots(len(rows), len(idx), figsize=(3 * len(idx), 3 * len(rows)),
                              squeeze=False)
     mean = np.array(IMAGENET_MEAN).reshape(3, 1, 1)
@@ -95,7 +94,7 @@ def train_one(cfg, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=Non
     out_dir.mkdir(parents=True, exist_ok=True)
 
     train_df, val_df = load_seg_fold(ann_csv, splits_csv, fold)
-    train_ds = SwapFundusDataset(train_df, img_dir, seg_train_transforms(cfg.seg_img_size),
+    train_ds = SwapFundusDataset(train_df, img_dir, swap_train_transforms(cfg.seg_img_size),
                                 swap=swap, seed=seed)
     val_ds = SwapFundusDataset(val_df, img_dir, seg_val_transforms(cfg.seg_img_size),
                                swap=False, seed=seed)

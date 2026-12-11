@@ -16,16 +16,57 @@ Rows whose image file is missing on disk are dropped with a warning, never an
 error (same protocol as MonaiFundusDataset).
 """
 
+import math
 from pathlib import Path
 
 import cv2
 import numpy as np
 import pandas as pd
 from torch.utils.data import Dataset
+from monai.transforms import (Compose, Lambdad, RandAdjustContrastd, RandAffined,
+                              RandFlipd, RandGaussianSmoothd, RandScaleIntensityd,
+                              RandSpatialCropd, Resized, ToTensord)
 
 from monai_preproc.data import make_fundus_mask
 from monai_preproc.lens_clusters import cluster_annotations
 from monai_preproc.lens_swap import FRAME_H, FRAME_W, ellipse_mask, swap_lens
+from monai_preproc.transforms import (_normalize, hwc_to_chw, mask_add_channel,
+                                      to_float_01)
+
+
+def swap_train_transforms(img_size, frame=FRAME_H):
+    """Train chain for the full-res square frames, matching the semantics of
+    cropping.segmentation_pipeline.get_transforms(train=True): a random
+    80-100% SQUARE CROP OF THE INPUT FRAME (albu RandomResizedCrop scale 0.8-1.0)
+    resized to img_size, flips, affine (rotate +/-180, translate +/-5% of the
+    frame, scale 0.95-1.05), blur, brightness/contrast, ImageNet normalize.
+
+    NOTE: monai_preproc.transforms.seg_train_transforms crops roi 0.8-1.0 of
+    *img_size* instead of the input frame -- at 256 that is a ~230px patch of the
+    1920px frame upscaled to 256 (extreme zoom, lens usually cropped out)."""
+    s = int(img_size)
+    return Compose([
+        Lambdad(keys="image", func=hwc_to_chw),
+        Lambdad(keys="mask", func=mask_add_channel),
+        RandSpatialCropd(keys=("image", "mask"),
+                         roi_size=(int(0.8 * frame), int(0.8 * frame)),
+                         max_roi_size=(frame, frame), random_size=True, random_center=True),
+        Resized(keys=("image", "mask"), spatial_size=(s, s), mode=("bilinear", "nearest")),
+        RandFlipd(keys=("image", "mask"), prob=0.5, spatial_axis=0),
+        RandFlipd(keys=("image", "mask"), prob=0.5, spatial_axis=1),
+        RandAffined(keys=("image", "mask"), prob=0.7,
+                    rotate_range=(math.pi, math.pi),
+                    translate_range=(0.05 * frame, 0.05 * frame),
+                    scale_range=(0.95, 1.05),
+                    mode=("bilinear", "nearest"), padding_mode="border"),
+        RandGaussianSmoothd(keys="image", prob=0.3, sigma_x=(0.25, 1.0)),
+        RandScaleIntensityd(keys="image", prob=0.5, factors=0.15),
+        RandAdjustContrastd(keys="image", prob=0.5, gamma=(0.85, 1.15)),
+        ToTensord(keys=("image", "mask")),
+        Lambdad(keys="image", func=to_float_01),
+        Lambdad(keys="mask", func=lambda m: m.float()),
+        _normalize(),
+    ])
 
 
 def load_rgb(img_dir, filename):
