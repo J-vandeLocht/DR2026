@@ -184,12 +184,15 @@ def plot_swaps(rows, out_png, disp_h=400, dpi=200):
                  fontsize=12, fontweight="bold", y=0.995)
     scale = disp_h / FRAME_H
     disp_w = int(FRAME_W * scale)
+    row_anchor = []
     for r, (label, pairs) in enumerate(rows):
         for p in range(n_pairs):
             for j in range(2):
                 ci = 3 * p + j  # 2 image cols + 1 spacer per pair
                 ax = fig.add_subplot(spec[r, ci])
                 ax.axis("off")
+                if p == 0 and j == 0:
+                    row_anchor.append(ax)
                 if p < len(pairs):
                     img_a, row_a, img_b, row_b = pairs[p]
                     if j == 0:
@@ -205,10 +208,12 @@ def plot_swaps(rows, out_png, disp_h=400, dpi=200):
                                                (255, 40, 40), thickness=3))
                         if r == 0:
                             ax.set_title("swap", fontsize=10, fontweight="bold")
-                    cap = f"r={row_b['r_mean']:.0f}px" if j else f"r={row_a['r_mean']:.0f}px"
-                    ax.text(0.5, -0.03, cap, transform=ax.transAxes, ha="center",
-                            fontsize=8, color="0.35")
-        fig.text(0.004, 1 - (r + 0.5) / k, label, ha="left", va="center",
+    # anchor each row label to its first panel's axes so labels always align
+    # with the frames, independent of suptitle/tight-bbox shifts
+    fig.canvas.draw()
+    for r, (label, pairs) in enumerate(rows):
+        pos = row_anchor[r].get_position()
+        fig.text(0.004, pos.y0 + pos.height / 2, label, ha="left", va="center",
                  fontsize=10, fontweight="bold")
     fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
