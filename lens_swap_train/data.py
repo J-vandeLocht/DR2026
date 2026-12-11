@@ -32,12 +32,13 @@ def load_rgb(img_dir, filename):
     img = cv2.imread(str(Path(img_dir) / filename))
     if img is None:
         raise FileNotFoundError(f"unreadable image {img_dir}/{filename}")
-    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-    # CSV coordinates are in the square 1920x1920 space (pad_to_square); stored
-    # PNGs can have a different height, so always resize to the square frame
+    # CSV coordinates are in the square 1920x1920 space (pad_to_square); a stored
+    # frame of any other size is a data error -- fail loudly, never resize
     if img.shape[:2] != (FRAME_H, FRAME_W):
-        img = cv2.resize(img, (FRAME_W, FRAME_H))
-    return img
+        raise ValueError(f"{img_dir}/{filename} has shape {img.shape[:2]}, expected "
+                         f"({FRAME_H}, {FRAME_W}) -- re-run cropping.sample_frames.pad_to_square "
+                         f"or fix the source frame")
+    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
 
 
 class SwapFundusDataset(Dataset):
