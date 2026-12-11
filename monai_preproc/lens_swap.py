@@ -11,6 +11,9 @@ an axis-aligned affine maps B's ellipse exactly onto A's ellipse
 (scale rx_A/rx_B, ry_A/ry_B + translation of the centers), warps B's image and
 its ellipse mask with cv2.warpAffine, and composites with a feathered mask.
 The new GT annotation is A's ellipse (the pasted lens is warped to fit it).
+Because annotations often have the ellipse extending beyond the frame, warped
+pixels whose source lies outside the donor frame (black after the warp) are
+first filled with the mean color of the donor's in-frame lens pixels.
 
 Frames are read from --img_dir (default cropping/frames_to_annotate_larger, the
 same dir the seg stage uses). Frames missing on disk fall back to a synthetic
@@ -86,7 +89,13 @@ def ellipse_mask(row, shape=(FRAME_H, FRAME_W)):
 
 def swap_lens(img_a, row_a, img_b, row_b):
     """Paste B's lens region into A, warped to A's ellipse. Returns the composite
-    image (uint8 RGB). The matching new GT mask is ellipse_mask(row_a)."""
+    image (uint8 RGB). The matching new GT mask is ellipse_mask(row_a).
+
+    Annotations often have the ellipse extending beyond the frame, so parts of
+    the source lens do not exist: the warp would fill them black. Following that
+    observation we first let those outlier pixels be black (warp fill), then
+    replace them with the mean color of B's actual (in-frame) lens pixels,
+    before compositing."""
     sx = row_a["radius_x"] / row_b["radius_x"]
     sy = row_a["radius_y"] / row_b["radius_y"]
     m = np.array([[sx, 0, row_a["center_x"] - sx * row_b["center_x"]],
@@ -94,19 +103,33 @@ def swap_lens(img_a, row_a, img_b, row_b):
     warped_b = cv2.warpAffine(img_b, m, (FRAME_W, FRAME_H))
     warped_mask = cv2.warpAffine(ellipse_mask(row_b), m, (FRAME_W, FRAME_H))
     warped_mask = cv2.GaussianBlur(warped_mask, (0, 0), 3)  # feathered edge
+    # warp a validity mask to find target pixels whose source lies outside B's
+    # frame (black after the warp, including the feathered rim) and fill them
+    # with the mean color of B's actual in-frame lens pixels
+    warped_valid = cv2.warpAffine(np.ones((FRAME_H, FRAME_W), np.float32), m,
+                                  (FRAME_W, FRAME_H))
+    lens_px = img_b[ellipse_mask(row_b) > 0]
+    mean_color = lens_px.mean(axis=0) if len(lens_px) else img_b.reshape(-1, 3).mean(axis=0)
+    outlier = (warped_mask > 0) & (warped_valid < 0.999)
+    warped_b[outlier] = mean_color
     out = img_a.astype(np.float32) * (1 - warped_mask[..., None]) \
         + warped_b.astype(np.float32) * warped_mask[..., None]
     return np.clip(out, 0, 255).astype(np.uint8)
 
 
 def pick_pairs(cluster_df, n_examples, seed=0):
-    """n_examples (A, B) pairs within one cluster, spread over the size range:
-    pair the smallest with the largest, second-smallest with second-largest, ...
-    so the warp is as visible as possible."""
+    """(A, B) pairs within one cluster. Small groups (n <= 2*n_examples): cycle
+    through the frames (i paired with i+1) so every frame is shown, even a lone
+    frame (paired with itself). Larger groups: pair extremes (smallest with
+    largest, ...) so the warp is as visible as possible."""
     sub = cluster_df.sort_values("r_mean").reset_index(drop=True)
-    n = min(n_examples, len(sub) // 2)
-    pairs = [(sub.iloc[i], sub.iloc[len(sub) - 1 - i]) for i in range(n)]
-    return pairs
+    n = len(sub)
+    if n == 0:
+        return []
+    if n <= 2 * n_examples:
+        return [(sub.iloc[i], sub.iloc[(i + 1) % n]) for i in range(min(n_examples, n))]
+    count = min(n_examples, n // 2)
+    return [(sub.iloc[i], sub.iloc[n - 1 - i]) for i in range(count)]
 
 
 def draw_ellipse(img, row, color, thickness=4):
