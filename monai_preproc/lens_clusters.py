@@ -100,8 +100,8 @@ def plot_clusters(df, centers, out_png):
                            edgecolors="none")
         ax_scatter.scatter(*centers[c], marker="X", s=160, color=colors[c],
                            edgecolors="black", linewidths=1.2, zorder=5)
-    ax_scatter.set_xlabel("radius_x (px, frame width 1080)")
-    ax_scatter.set_ylabel("radius_y (px, frame height 1920)")
+    ax_scatter.set_xlabel("radius_x (px, square 1920x1920 frame)")
+    ax_scatter.set_ylabel("radius_y (px, square 1920x1920 frame)")
     ax_scatter.set_title("Lens annotations grouped by (radius_x, radius_y)")
     ax_scatter.set_aspect("equal")
     ax_scatter.legend(loc="upper left", fontsize=9)

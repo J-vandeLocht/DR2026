@@ -41,7 +41,12 @@ import pandas as pd
 
 from .lens_clusters import DEFAULT_ANN_CSV, cluster_annotations
 
-FRAME_H, FRAME_W = 1920, 1080  # frames are 1080x1920, width x height (portrait)
+# Frames on disk are SQUARE 1920x1920 PNGs: the raw 1080x1920 (WxH) video frames
+# are padded with pure black by cropping.sample_frames.pad_to_square
+# (side=1920, y_off=420, x_off=0), and the annotation CSV coordinates are already
+# in this square space (annotation_app_video saves coords relative to the
+# square PNG). PNG is lossless, so the padding is exactly 0.
+FRAME_H, FRAME_W = 1920, 1920
 
 
 def synthetic_frame(row, seed=0):
@@ -49,7 +54,7 @@ def synthetic_frame(row, seed=0):
     not on disk): dark noisy background, bright disk at (center, radii) with a
     radial falloff, a few dark vessel strokes and an optic-disc blob."""
     rng = np.random.RandomState(seed)
-    img = rng.normal(18, 6, (FRAME_H, FRAME_W)).repeat(3).reshape(FRAME_H, FRAME_W, 3)
+    img = np.zeros((FRAME_H, FRAME_W, 3))  # pure black padding, like the real PNGs
     yy, xx = np.mgrid[0:FRAME_H, 0:FRAME_W]
     cx, cy = row["center_x"], row["center_y"]
     rx, ry = row["radius_x"], row["radius_y"]
@@ -57,7 +62,7 @@ def synthetic_frame(row, seed=0):
     inside = e <= 1.0
     falloff = np.clip(1 - 0.55 * e, 0, 1)
     img[inside] += (150 * falloff[inside])[:, None]
-    img += rng.normal(0, 7, img.shape)
+    img[inside] += rng.normal(0, 7, (inside.sum(), 3))
     for _ in range(7):  # vessel strokes
         x, y = cx + rng.uniform(-0.7, 0.7) * rx, cy + rng.uniform(-0.7, 0.7) * ry
         for _ in range(40):
@@ -91,11 +96,13 @@ def swap_lens(img_a, row_a, img_b, row_b):
     """Paste B's lens region into A, warped to A's ellipse. Returns the composite
     image (uint8 RGB). The matching new GT mask is ellipse_mask(row_a).
 
-    Annotations often have the ellipse extending beyond the frame, so parts of
-    the source lens do not exist: the warp would fill them black. Following that
-    observation we first let those outlier pixels be black (warp fill), then
-    replace them with the mean color of B's actual (in-frame) lens pixels,
-    before compositing."""
+    Annotations often have the ellipse extending beyond the square frame (into
+    the black padding or past its edge), so parts of the source lens do not
+    exist: the warp would fill them black. Since the frames are saved as
+    lossless PNGs, background/padding is exactly 0, so we detect those black
+    outlier pixels (threshold 0) inside the warped lens -- including the
+    feathered rim -- and replace them with the mean color of B's actual
+    non-black lens pixels before compositing."""
     sx = row_a["radius_x"] / row_b["radius_x"]
     sy = row_a["radius_y"] / row_b["radius_y"]
     m = np.array([[sx, 0, row_a["center_x"] - sx * row_b["center_x"]],
@@ -103,14 +110,10 @@ def swap_lens(img_a, row_a, img_b, row_b):
     warped_b = cv2.warpAffine(img_b, m, (FRAME_W, FRAME_H))
     warped_mask = cv2.warpAffine(ellipse_mask(row_b), m, (FRAME_W, FRAME_H))
     warped_mask = cv2.GaussianBlur(warped_mask, (0, 0), 3)  # feathered edge
-    # warp a validity mask to find target pixels whose source lies outside B's
-    # frame (black after the warp, including the feathered rim) and fill them
-    # with the mean color of B's actual in-frame lens pixels
-    warped_valid = cv2.warpAffine(np.ones((FRAME_H, FRAME_W), np.float32), m,
-                                  (FRAME_W, FRAME_H))
     lens_px = img_b[ellipse_mask(row_b) > 0]
+    lens_px = lens_px[lens_px.max(axis=1) > 0]  # non-black lens pixels only
     mean_color = lens_px.mean(axis=0) if len(lens_px) else img_b.reshape(-1, 3).mean(axis=0)
-    outlier = (warped_mask > 0) & (warped_valid < 0.999)
+    outlier = (warped_mask > 0) & (warped_b.max(axis=2) == 0)  # black, threshold 0
     warped_b[outlier] = mean_color
     out = img_a.astype(np.float32) * (1 - warped_mask[..., None]) \
         + warped_b.astype(np.float32) * warped_mask[..., None]
