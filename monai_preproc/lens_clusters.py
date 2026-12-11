@@ -27,6 +27,20 @@ import pandas as pd
 
 DEFAULT_ANN_CSV = "cropping/annotations_cropping_2025.csv"
 
+# Preset of well-distinguishable categorical colors (Okabe-Ito, colorblind-safe,
+# plus two extras). Used in order; only when k exceeds the palette do we fall
+# back to a continuous gradient.
+PALETTE = ["#E69F00", "#56B4E9", "#009E73", "#F0E442", "#0072B2",
+           "#D55E00", "#CC79A7", "#999999", "#000000", "#882255"]
+
+
+def cluster_colors(k):
+    """Colors for k clusters: the first k preset colors, or a viridis gradient
+    as fallback when k > len(PALETTE)."""
+    if k <= len(PALETTE):
+        return PALETTE[:k]
+    return list(plt.cm.viridis(np.linspace(0, 0.9, k)))
+
 
 def kmeans_2d(points, k, seed=0, iters=100):
     """Small deterministic k-means on 2D points (numpy only, fixed seed).
@@ -78,7 +92,7 @@ def plot_clusters(df, centers, out_png):
     fig, (ax_scatter, ax_hist) = plt.subplots(
         1, 2, figsize=(13, 6), gridspec_kw={"width_ratios": [3, 2]})
     k = df["cluster"].max() + 1
-    colors = plt.cm.viridis(np.linspace(0, 0.9, k))
+    colors = cluster_colors(k)
     for c in range(k):
         sub = df[df["cluster"] == c]
         ax_scatter.scatter(sub["radius_x"], sub["radius_y"], s=18, alpha=0.75,
