@@ -172,9 +172,9 @@ def plot_swaps(rows, out_png, disp_h=400, dpi=200):
     for p in range(n_pairs):
         ratios += [1, 1]
         if p < n_pairs - 1:
-            ratios.append(0.10)
+            ratios.append(0.45)  # wide gap BETWEEN pairs
     spec = plt.matplotlib.gridspec.GridSpec(k, len(ratios), width_ratios=ratios,
-                                            wspace=0.05, hspace=0.18)
+                                            wspace=0.005, hspace=0.18)  # GT|swap nearly touching
     # square 1920x1920 frames: give each panel box the same (square) aspect
     fig_w = 1.02 * len(ratios) + 1.6
     fig_h = k * (fig_w - 1.6) / len(ratios) + 0.9
@@ -195,6 +195,10 @@ def plot_swaps(rows, out_png, disp_h=400, dpi=200):
                     row_anchor.append(ax)
                 if p < len(pairs):
                     img_a, row_a, img_b, row_b = pairs[p]
+                    edge = (0.1, 0.75, 0.1) if j == 0 else (0.9, 0.15, 0.15)
+                    ax.add_patch(plt.Rectangle((0, 0), 1, 1, transform=ax.transAxes,
+                                               fill=False, edgecolor=edge, lw=2.5,
+                                               zorder=10))
                     if j == 0:
                         small = cv2.resize(img_a, (disp_w, disp_h))
                         ax.imshow(draw_ellipse(small, scaled_row(row_a, scale),
