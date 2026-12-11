@@ -42,11 +42,15 @@ import pandas as pd
 from .lens_clusters import DEFAULT_ANN_CSV, cluster_annotations
 
 # Frames on disk are SQUARE 1920x1920 PNGs: the raw 1080x1920 (WxH) video frames
-# are padded with pure black by cropping.sample_frames.pad_to_square
-# (side=1920, y_off=420, x_off=0), and the annotation CSV coordinates are already
-# in this square space (annotation_app_video saves coords relative to the
-# square PNG). PNG is lossless, so the padding is exactly 0.
-FRAME_H, FRAME_W = 1920, 1920
+# are padded with pure black by cropping.sample_frames.pad_to_square, i.e.
+# side=1920, x_off=(1920-1080)//2=420, y_off=0 -- the real frame occupies the
+# central 1080-wide column strip, the rest is padding. The annotation CSV
+# coordinates are already in this square space (annotation_app_video saves coords
+# relative to the square PNG). PNG is lossless, so the padding is exactly 0.
+RAW_W, RAW_H = 1080, 1920          # raw video frame, width x height
+FRAME_H = FRAME_W = 1920           # square padded frame on disk
+X_OFF = (FRAME_W - RAW_W) // 2     # 420, as in pad_to_square
+Y_OFF = (FRAME_H - RAW_H) // 2     # 0
 
 
 def synthetic_frame(row, seed=0):
@@ -71,7 +75,10 @@ def synthetic_frame(row, seed=0):
             y += rng.uniform(-6, 6)
     cv2.circle(img, (int(cx + 0.35 * rx), int(cy - 0.1 * ry)), int(0.12 * rx),
                (230, 200, 190), -1)  # optic disc
-    return np.clip(img, 0, 255).astype(np.uint8)
+    img = np.clip(img, 0, 255)
+    img[:, :X_OFF] = 0             # black padding outside the raw frame,
+    img[:, X_OFF + RAW_W:] = 0     # like pad_to_square produces
+    return img.astype(np.uint8)
 
 
 def load_frame(img_dir, row, seed=0):
@@ -96,13 +103,14 @@ def swap_lens(img_a, row_a, img_b, row_b):
     """Paste B's lens region into A, warped to A's ellipse. Returns the composite
     image (uint8 RGB). The matching new GT mask is ellipse_mask(row_a).
 
-    Annotations often have the ellipse extending beyond the square frame (into
-    the black padding or past its edge), so parts of the source lens do not
-    exist: the warp would fill them black. Since the frames are saved as
-    lossless PNGs, background/padding is exactly 0, so we detect those black
-    outlier pixels (threshold 0) inside the warped lens -- including the
-    feathered rim -- and replace them with the mean color of B's actual
-    non-black lens pixels before compositing."""
+    Annotations often have the ellipse extending beyond the square frame, so
+    parts of the source lens do not exist and the warp would fill them black.
+    Since the frames are lossless PNGs, background is exactly 0, so we detect
+    those black outlier pixels (threshold 0) inside the warped lens -- including
+    the feathered rim, i.e. exactly the places where the warp needs information
+    from outside the image -- and replace them with the mean color of B's
+    actual non-black lens pixels. Afterwards the padding outside the raw
+    1080x1920 frame strip is set back to black."""
     sx = row_a["radius_x"] / row_b["radius_x"]
     sy = row_a["radius_y"] / row_b["radius_y"]
     m = np.array([[sx, 0, row_a["center_x"] - sx * row_b["center_x"]],
@@ -117,7 +125,10 @@ def swap_lens(img_a, row_a, img_b, row_b):
     warped_b[outlier] = mean_color
     out = img_a.astype(np.float32) * (1 - warped_mask[..., None]) \
         + warped_b.astype(np.float32) * warped_mask[..., None]
-    return np.clip(out, 0, 255).astype(np.uint8)
+    out = np.clip(out, 0, 255).astype(np.uint8)
+    out[:, :X_OFF] = 0             # padding outside the raw 1080x1920 strip
+    out[:, X_OFF + RAW_W:] = 0     # is black again in the square frame
+    return out
 
 
 def pick_pairs(cluster_df, n_examples, seed=0):
@@ -142,27 +153,37 @@ def draw_ellipse(img, row, color, thickness=4):
     return out
 
 
-def plot_swaps(rows, out_png, disp_h=230):
+def scaled_row(row, scale):
+    """Annotation row scaled to a downscaled image."""
+    r = row.copy()
+    for col in ("center_x", "center_y", "radius_x", "radius_y"):
+        r[col] = r[col] * scale
+    return r
+
+
+def plot_swaps(rows, out_png, disp_h=400, dpi=200):
     """rows: list of (cluster_label, [(img_a, row_a, img_b, row_b), ...]).
-    Grid: one row per cluster, 5 pairs x 2 images with spacer columns."""
+    Grid: one row per cluster, up to 5 pairs x 2 images (GT | swap) with narrow
+    spacer columns between pairs. Rows with fewer pairs simply show fewer
+    panels; every frame of a small cluster is shown."""
     k = len(rows)
     n_pairs = max(len(r[1]) for r in rows)
-    # 2 image cols + narrow spacer per pair (spacer dropped after last pair)
-    ratios, cols = [], []
+    ratios = []
     for p in range(n_pairs):
         ratios += [1, 1]
-        cols += [(p, 0), (p, 1)]
         if p < n_pairs - 1:
-            ratios.append(0.12)
-            cols.append(None)
+            ratios.append(0.10)
     spec = plt.matplotlib.gridspec.GridSpec(k, len(ratios), width_ratios=ratios,
-                                            wspace=0.04, hspace=0.12)
-    # frames are 1080x1920 (WxH, portrait): size the figure so each panel box
-    # has the same aspect as the frames, otherwise imshow letterboxes them
-    fig_w = 1.05 * len(ratios) + 1.2
-    fig_h = k * (fig_w - 1.2) / (len(ratios) * (FRAME_W / FRAME_H)) + 0.5
+                                            wspace=0.05, hspace=0.18)
+    # square 1920x1920 frames: give each panel box the same (square) aspect
+    fig_w = 1.02 * len(ratios) + 1.6
+    fig_h = k * (fig_w - 1.6) / len(ratios) + 0.9
     fig = plt.figure(figsize=(fig_w, fig_h))
+    fig.suptitle("Lens-swap augmentation: per size cluster, GT frame (green) vs frame with "
+                 "another cluster-mate's lens warped in (red)",
+                 fontsize=12, fontweight="bold", y=0.995)
     scale = disp_h / FRAME_H
+    disp_w = int(FRAME_W * scale)
     for r, (label, pairs) in enumerate(rows):
         for p in range(n_pairs):
             for j in range(2):
@@ -172,19 +193,24 @@ def plot_swaps(rows, out_png, disp_h=230):
                 if p < len(pairs):
                     img_a, row_a, img_b, row_b = pairs[p]
                     if j == 0:
-                        ax.imshow(cv2.resize(draw_ellipse(img_a, row_a, (0, 255, 0)),
-                                              (int(FRAME_W * scale), disp_h)))
+                        small = cv2.resize(img_a, (disp_w, disp_h))
+                        ax.imshow(draw_ellipse(small, scaled_row(row_a, scale),
+                                               (0, 255, 0), thickness=3))
                         if r == 0:
-                            ax.set_title("GT", fontsize=9)
+                            ax.set_title("GT", fontsize=10, fontweight="bold")
                     else:
                         art = swap_lens(img_a, row_a, img_b, row_b)
-                        ax.imshow(cv2.resize(draw_ellipse(art, row_a, (255, 40, 40)),
-                                             (int(FRAME_W * scale), disp_h)))
+                        small = cv2.resize(art, (disp_w, disp_h))
+                        ax.imshow(draw_ellipse(small, scaled_row(row_a, scale),
+                                               (255, 40, 40), thickness=3))
                         if r == 0:
-                            ax.set_title("swap", fontsize=9)
-        fig.text(0.005, 1 - (r + 0.5) / k, label, ha="left", va="center",
+                            ax.set_title("swap", fontsize=10, fontweight="bold")
+                    cap = f"r={row_b['r_mean']:.0f}px" if j else f"r={row_a['r_mean']:.0f}px"
+                    ax.text(0.5, -0.03, cap, transform=ax.transAxes, ha="center",
+                            fontsize=8, color="0.35")
+        fig.text(0.004, 1 - (r + 0.5) / k, label, ha="left", va="center",
                  fontsize=10, fontweight="bold")
-    fig.savefig(out_png, dpi=150, bbox_inches="tight")
+    fig.savefig(out_png, dpi=dpi, bbox_inches="tight")
     plt.close(fig)
 
 
@@ -211,7 +237,7 @@ def main():
     for c in range(args.k):
         sub = df[df["cluster"] == c]
         pairs = pick_pairs(sub, args.examples, seed=args.seed)
-        label = (f"cluster {c}\n{sub['r_mean'].min():.0f}-"
+        label = (f"cluster {c} (n={len(sub)})\n{sub['r_mean'].min():.0f}-"
                  f"{sub['r_mean'].max():.0f}px")
         imgs = []
         for row_a, row_b in pairs:
