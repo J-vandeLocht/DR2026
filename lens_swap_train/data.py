@@ -25,14 +25,19 @@ from torch.utils.data import Dataset
 
 from monai_preproc.data import make_fundus_mask
 from monai_preproc.lens_clusters import cluster_annotations
-from monai_preproc.lens_swap import ellipse_mask, swap_lens
+from monai_preproc.lens_swap import FRAME_H, FRAME_W, ellipse_mask, swap_lens
 
 
 def load_rgb(img_dir, filename):
     img = cv2.imread(str(Path(img_dir) / filename))
     if img is None:
         raise FileNotFoundError(f"unreadable image {img_dir}/{filename}")
-    return cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    img = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
+    # CSV coordinates are in the square 1920x1920 space (pad_to_square); stored
+    # PNGs can have a different height, so always resize to the square frame
+    if img.shape[:2] != (FRAME_H, FRAME_W):
+        img = cv2.resize(img, (FRAME_W, FRAME_H))
+    return img
 
 
 class SwapFundusDataset(Dataset):

@@ -21,6 +21,10 @@ fold and one row per run is written to results/metrics_best_checkpoints.csv.
 import argparse
 from pathlib import Path
 
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 import torch
@@ -32,13 +36,45 @@ from monai_preproc.configs import ARCH_GRID, PreprocConfig
 from monai_preproc.data import load_seg_fold
 from monai_preproc.models import build_seg_model, load_seg_model, save_checkpoint
 from monai_preproc.train import binary_counts, save_improvement_plot, seed_everything
-from monai_preproc.transforms import seg_train_transforms, seg_val_transforms
+from monai_preproc.transforms import (IMAGENET_MEAN, IMAGENET_STD, seg_train_transforms,
+                                      seg_val_transforms)
 
 from .data import SwapFundusDataset
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 CONFIGS = {"unet_b0_256": "unet_b0_256", "unetpp_b0_256": "unetpp_b0_256"}
 MODES = ("normal", "special")
+
+
+def save_augmentation_preview(train_df, img_dir, cfg, out_dir, swap, n=4, seed=42):
+    """Save a preview of the actual training inputs (after the train transforms):
+    top row = normal samples, bottom row = lens-swapped samples (special mode
+    only), each with its GT mask overlaid in red. Saved under <out_dir>/vis/."""
+    s = cfg.seg_img_size
+    ds_plain = SwapFundusDataset(train_df, img_dir, seg_train_transforms(s), swap=False, seed=seed)
+    idx = np.random.RandomState(seed).choice(len(ds_plain), size=min(n, len(ds_plain)),
+                                            replace=False)
+    rows = [("normal", ds_plain)] + ([("lens-swap", SwapFundusDataset(
+        train_df, img_dir, seg_train_transforms(s), swap=True, seed=seed))] if swap else [])
+    fig, axes = plt.subplots(len(rows), len(idx), figsize=(3 * len(idx), 3 * len(rows)),
+                             squeeze=False)
+    mean = np.array(IMAGENET_MEAN).reshape(3, 1, 1)
+    std = np.array(IMAGENET_STD).reshape(3, 1, 1)
+    for r, (tag, ds) in enumerate(rows):
+        for c, i in enumerate(idx):
+            item = ds[int(i)]
+            img = (item["image"].numpy() * std + mean).transpose(1, 2, 0).clip(0, 1)
+            mask = item["mask"].numpy()[0] > 0.5
+            ax = axes[r][c]
+            ax.imshow(img)
+            ax.contour(mask, levels=[0.5], colors="r", linewidths=1.5)
+            ax.set_title(f"{tag} #{i}", fontsize=8)
+            ax.axis("off")
+    out_path = Path(out_dir) / "vis" / "augmentation_preview.png"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_path, dpi=150, bbox_inches="tight")
+    plt.close(fig)
+    return out_path
 
 
 def train_one(cfg, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=None,
@@ -66,6 +102,8 @@ def train_one(cfg, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=Non
     if len(train_ds) == 0 or len(val_ds) == 0:
         raise RuntimeError(f"fold {fold}: empty train ({len(train_ds)}) or val ({len(val_ds)}) "
                            f"after dropping missing files -- check --img_dir {img_dir}")
+    preview = save_augmentation_preview(train_df, img_dir, cfg, out_dir, swap, seed=seed)
+    log(f"   -> training-input preview saved to {preview}")
     pin = device.type == "cuda"
     train_loader = DataLoader(train_ds, batch_size=batch_size, shuffle=True,
                               num_workers=num_workers, pin_memory=pin)
