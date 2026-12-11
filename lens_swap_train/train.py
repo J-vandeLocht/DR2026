@@ -43,7 +43,7 @@ from .data import SwapFundusDataset
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 CONFIGS = {"unet_b0_256": "unet_b0_256", "unetpp_b0_256": "unetpp_b0_256"}
-MODES = ("normal", "special")
+MODES = ("special", "normal")  # experimental lens-swap runs first
 
 
 def save_augmentation_preview(train_df, img_dir, cfg, out_dir, swap, n=4, seed=42):
