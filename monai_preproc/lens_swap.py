@@ -41,7 +41,7 @@ import pandas as pd
 
 from .lens_clusters import DEFAULT_ANN_CSV, cluster_annotations
 
-FRAME_H, FRAME_W = 1080, 1920
+FRAME_H, FRAME_W = 1920, 1080  # frames are 1080x1920, width x height (portrait)
 
 
 def synthetic_frame(row, seed=0):
@@ -154,7 +154,11 @@ def plot_swaps(rows, out_png, disp_h=230):
             cols.append(None)
     spec = plt.matplotlib.gridspec.GridSpec(k, len(ratios), width_ratios=ratios,
                                             wspace=0.04, hspace=0.12)
-    fig = plt.figure(figsize=(2.1 * len(ratios) * 0.55 + 1.5, 1.9 * k + 0.6))
+    # frames are 1080x1920 (WxH, portrait): size the figure so each panel box
+    # has the same aspect as the frames, otherwise imshow letterboxes them
+    fig_w = 1.05 * len(ratios) + 1.2
+    fig_h = k * (fig_w - 1.2) / (len(ratios) * (FRAME_W / FRAME_H)) + 0.5
+    fig = plt.figure(figsize=(fig_w, fig_h))
     scale = disp_h / FRAME_H
     for r, (label, pairs) in enumerate(rows):
         for p in range(n_pairs):
