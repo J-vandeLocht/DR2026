@@ -1,8 +1,8 @@
 """Train the informative-frame selection classifier for Paxos2025.
 
 One run per fold: fold i trains on the rows with fold==i & split=="train" of the split
-CSV built by informative_frames/make_splits_from_cropping.py
-(split_info_5fold_paxos2025_from_q5v3.csv, built by cropping/make_splits_from_q5v3.py) and
+CSV built by cropping/make_splits_from_q5v3.py
+(split_info_5fold_paxos2025_from_q5v3.csv) and
 validates on fold==i & split=="val", so the val frames of fold i were never seen during
 training. The training images are the frames cropped by informative_frames/crop_frames.py
 (<img_base>/frames_cropped/<label>/<filename>, each cropped by the fold model of its own

@@ -1,0 +1,20 @@
+[versions]
+agp = "8.7.3"
+kotlin = "2.0.21"
+activity = "1.9.3"
+onnxruntime = "1.20.0"
+# Official OpenCV Android AAR on Maven Central (since 4.9.0). 4.14.0 = latest 4.x,
+# built with a recent NDK so its native libs load on new emulators (the old
+# com.quickbirdstudios:opencv:4.5.3 AAR fails on API 34+ x86_64 with
+# "cannot locate symbol __lttf2"; org.openpnp:opencv is a desktop jar without the
+# org.opencv.android classes).
+opencv = "4.14.0"
+
+[libraries]
+androidx-activity-ktx = { group = "androidx.activity", name = "activity-ktx", version.ref = "activity" }
+onnxruntime-android = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxruntime" }
+opencv = { group = "org.opencv", name = "opencv", version.ref = "opencv" }
+
+[plugins]
+android-application = { id = "com.android.application", version.ref = "agp" }
+kotlin-android = { id = "org.jetbrains.kotlin.android", version.ref = "kotlin" }
