@@ -1,16 +1,22 @@
-"""Data loading for the MONAI segmentation stage.
+"""Data loading for the MONAI pre-processing pipeline (seg + cls stages).
 
-Same data source as cropping/train_segmentation.py (cropping/annotations_cropping_2025.csv
-+ the q5_v3-derived split CSVs), so the anti-leakage val-fold protocol is
-identical. Unlike the original FundusDataset, rows whose files are not present
-on disk are skipped with a warning instead of raising -- the annotation CSV can
-list frames that are not downloaded locally, and that must never abort a run.
+Seg stage: same data source as cropping/train_segmentation.py
+(cropping/annotations_cropping_2025.csv + the q5_v3-derived split CSVs), so the
+anti-leakage val-fold protocol is identical. Cls stage: the informative-frame
+split CSV (informative_frames/split_info_5fold_paxos2025_from_q5v3.csv:
+filename, video_id, label, fold, split) over the frames cropped by
+monai_preproc.crop_inf (crops_dir/<label>/<filename>, ImageFolder layout like
+informative_frames/frames_cropped). Unlike the original FundusDataset, rows
+whose files are not present on disk are skipped with a warning instead of
+raising -- the CSVs can list frames that are not downloaded locally, and that
+must never abort a run.
 """
 
 import cv2
 import numpy as np
 import pandas as pd
 from pathlib import Path
+from PIL import Image
 from torch.utils.data import Dataset
 
 
@@ -71,3 +77,50 @@ class MonaiFundusDataset(Dataset):
         if self.transform:
             item = self.transform(item)
         return item
+
+
+def load_cls_fold(split_csv, fold):
+    """(train_df, val_df) of the informative-frame split CSV for one fold, exactly
+    like informative_frames.classify_frames.build_samples."""
+    df = pd.read_csv(split_csv)
+    df = df[df["fold"] == fold]
+    return df[df["split"] == "train"], df[df["split"] == "val"]
+
+
+def build_cls_samples(fold, split, crops_dir, split_csv):
+    """(path, label) pairs for one fold+split over the cropped frames
+    (<crops_dir>/<label>/<filename>); missing files are skipped with a warning."""
+    df = pd.read_csv(split_csv)
+    df = df[(df["fold"] == fold) & (df["split"] == split)]
+    folder = Path(crops_dir)
+    samples = []
+    n_missing = 0
+    for row in df.itertuples():
+        path = folder / str(int(row.label)) / row.filename
+        if path.exists():
+            samples.append((path, int(row.label)))
+        else:
+            n_missing += 1
+    if n_missing:
+        print(f"WARNING: {n_missing}/{len(df)} rows of fold={fold} {split} not found in "
+              f"{folder} -- skipped (run monai_preproc.crop_inf first)")
+    return samples
+
+
+class ClsDataset(Dataset):
+    """samples: list of (image_path, label); loads with PIL like
+    informative_frames.classify_frames.FrameDataset."""
+
+    def __init__(self, samples, transform=None):
+        self.samples = samples
+        self.transform = transform
+
+    def __getitem__(self, index):
+        path, y = self.samples[index]
+        x = Image.open(path).convert("RGB")
+        if self.transform:
+            x = self.transform(x)
+        return x, y
+
+    def __len__(self):
+        return len(self.samples)

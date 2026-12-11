@@ -8,15 +8,19 @@ same anti-leakage val-fold protocol as `cropping/train_segmentation.py` (the
 original smp `UnetPlusPlus`/EfficientNet-B4 pipeline): fold *i* trains on
 `fold==i & split=="train"` and validates on `fold==i & split=="val"`.
 
-The informative-frame **classifier** is a separate pipeline and is intentionally
-not part of this package for now; it will be re-added once the best seg config
-is found.
+The informative-frame **classifier** (cls stage) is part of this package too, as two
+separate files (below): `crop_inf.py` crops the raw informative frames with ONE chosen
+seg config's checkpoints from the first grid search (`--seg_config`, e.g.
+`unet_b1_768` or any `unetpp_*` entry), and `sweep_cls.py` grid-searches the
+classifier configs on those crops in its own output folder.
 
 ## How it mirrors the original UNet++ pipeline
 
-- Model: `FlexibleUNet` with an ImageNet-pretrained EfficientNet backbone
-  (`flexunet_b4_768` matches `smp.UnetPlusPlus(efficientnet-b4, imagenet)` @768),
-  or a plain MONAI `UNet` (`unet_*` configs).
+- Model: UNet-style `FlexibleUNet` (`seg_arch="flexunet"`) or UNet++
+  (`seg_arch="unetpp"` = `smp.UnetPlusPlus`), both with an ImageNet-pretrained
+  EfficientNet backbone (`unetpp_b4_768` is exactly cropping/'s model @768).
+  Everything in the sweep grid is pretrained — from-scratch training does not
+  make sense for this task.
 - Training (`train.py`): Adam(lr=1e-4), batch_size=4, epochs=40, Dice loss from
   logits with smooth=1.0 — the same form as `smp.losses.DiceLoss(BINARY_MODE,
   from_logits=True)`; optional AMP (`--amp`); seed 42; best-val-micro-IoU
@@ -33,7 +37,8 @@ is found.
   plus cost columns (params/flops/latency_ms) in `summary.csv`.
 
 On top of the original, training adds **TensorBoard logging**
-(`<out_dir>/runs/fold_<i>/`; `tensorboard --logdir <out_dir>/runs`), **early
+(`<out_dir>/runs/fold_<i>/`; `tensorboard --logdir <out_dir>/runs`) logging
+`train/loss`, `val/iou`, `best/val_iou` and the improvement figure, **early
 stopping** (`patience=3` by default; disable with `PATIENCE=0 sbatch
 scripts/monai_sweep.sh` or `--patience 0`), and a **2×5 visualization saved on every
 new best val IoU** (`<out_dir>/vis/fold<i>_best_epoch<e>.png`: top row = original
@@ -44,18 +49,23 @@ blacked out; also logged to TensorBoard as `val/best_masked`).
 
 | File | Purpose |
 |---|---|
-| `configs.py` | `PreprocConfig` + named grids (`DEFAULT_GRID`, `FLEXUNET_GRID`) for the cost/performance sweep |
-| `transforms.py` | MONAI transform chains (val chain parity-tested against albumentations) |
-| `models.py` | MONAI `UNet` / `FlexibleUNet`; checkpoint + config-sidecar I/O; `measure_cost` (params/FLOPs/latency) |
-| `data.py` | Dataset over the cropping annotation/split CSVs; **missing files are skipped with a warning, never an error** |
-| `losses.py` | `ellipse_shape_loss`: differentiable ellipse shape prior (soft moments of the prediction vs GT mask; for an ellipse the second moments give center + semi-axes) |
-| `train.py` | `python -m monai_preproc.train --config NAME --fold i` — TensorBoard + early stopping + best-IoU checkpoint and 2×5 plot |
-| `evaluate.py` | `python -m monai_preproc.evaluate --config NAME --models_dir ... --out_dir ...` — same outputs as `cropping/eval/` + cost columns |
-| `sweep.py` | `python -m monai_preproc.sweep --out_dir results/monai_sweep` — trains+evaluates every grid config, writes `sweep_results.csv`, `pareto.csv`, `overview.png` |
+| `configs.py` | `PreprocConfig` + named grids (`DEFAULT_GRID`, `ARCH_GRID` for seg; `CLS_ARCH_GRID` for cls) for the cost/performance sweep |
+| `transforms.py` | MONAI transform chains for seg (val chain parity-tested against albumentations); cls chains identical to `informative_frames/classify_frames.py` |
+| `models.py` | seg: MONAI `UNet` / `FlexibleUNet` / smp `UnetPlusPlus`; cls: torchvision EfficientNet-b0..b4 with 1-logit head; checkpoint + config-sidecar I/O; `measure_cost` (params/FLOPs/latency) |
+| `data.py` | seg dataset over the cropping annotation/split CSVs; cls dataset over the cropped informative frames; **missing files are skipped with a warning, never an error** |
+| `crop_inf.py` | `python -m monai_preproc.crop_inf --seg_config unet_b1_768` — one-time crop step: crops the raw informative frames with the chosen seg config's checkpoints from `results/monai_sweep_full5` (never retrains seg; largest-CC + ellipse-fit mask, each frame by its own val-fold model) into `results/monai_sweep_cls/crops/<seg_config>/<label>/` |
+| `sweep_cls.py` | `python -m monai_preproc.sweep_cls --seg_config unet_b1_768` — cls grid search on those crops, own folder `results/monai_sweep_cls/` with `sweep_results.csv`, `pareto.csv`, `overview.png` (PR-AUC vs time) |
+| `train.py` | `--stage seg` (default): `python -m monai_preproc.train --config NAME --fold i` — TensorBoard + early stopping + best-IoU checkpoint and 2×5 plot. `--stage cls`: classifier training (best-val-PR-AUC checkpoint `cls_fold_<i>.pth`, TensorBoard, early stopping; **no per-model plots**) |
+| `evaluate.py` | `--stage seg` (default): same outputs as `cropping/eval/` + cost columns. `--stage cls`: `per_image_metrics.csv`, `summary.csv` (+ cost columns), `bar_summary.csv` (no plot) over the cls val folds |
+| `sweep.py` | seg grid only: `python -m monai_preproc.sweep --out_dir results/monai_sweep` — trains+evaluates every config, writes `sweep_results.csv`, `pareto.csv`, `overview.png` |
 | `vis_seg.py` | `python -m monai_preproc.vis_seg --config NAME --folds 0 1` — per-fold val prediction figures (input | GT | pred | TP/FP/FN + fitted ellipses) |
+| `eval_cc.py` | `python -m monai_preproc.eval_cc --sweep_csv results/monai_sweep_full5/sweep_results.csv` — re-evaluates every swept config three ways: normal (thr 0.5), largest-connected-component (as during extraction, imported from `informative_frames.crop_frames`), and ellipse-fit on that CC (`cv2.fitEllipse` on its contour — fast least-squares, no Hough); writes `sweep_results_postproc.csv` (incl. `postproc_ms` timed on the real predictions) + `overview_postproc.png` (three overlaid bars per config, mean over folds) |
+| `overview.py` | `python -m monai_preproc.overview --sweep_dir results/monai_sweep_full5` — merges the sweep CSV with the postproc CSV (which now carries `postproc_ms` measured on the **real** predicted masks by eval_cc; synthetic estimate only as fallback) and plots perf vs **total** runtime (`overview_cc.csv` + `overview_cc.png`, Pareto front on the CC series) |
 
-Shell entry points (additive): `scripts/monai_sweep.sh` (sweep) and
-`scripts/monai_vis_seg.sh` (val-prediction plots).
+Shell entry points (additive): `scripts/monai_sweep.sh` (sweep),
+`scripts/monai_vis_seg.sh` (val-prediction plots), `scripts/monai_eval_cc.sh`
+(normal vs largest-CC/ellipse eval of a finished sweep), `scripts/monai_overview.sh`
+(overview plot with postproc runtime included).
 
 ## Quick start
 
@@ -63,15 +73,15 @@ Shell entry points (additive): `scripts/monai_sweep.sh` (sweep) and
 pip install monai tensorboard   # plus the repo's existing env job_new
 
 # train one config, one fold (TensorBoard logs under monai_preproc/models/seg/runs/)
-python -u -m monai_preproc.train --config flexunet_b4_768 --fold 0 --amp
+python -u -m monai_preproc.train --config unetpp_b4_768 --fold 0 --amp
 tensorboard --logdir monai_preproc/models/seg/runs
 
 # evaluate it (same output files as cropping/eval/)
-python -u -m monai_preproc.evaluate --config flexunet_b4_768 \
-  --models_dir monai_preproc/models/seg --out_dir monai_preproc/eval/flexunet_b4_768
+python -u -m monai_preproc.evaluate --config unetpp_b4_768 \
+  --models_dir monai_preproc/models/seg --out_dir monai_preproc/eval/unetpp_b4_768
 
 # inspect val predictions of a swept config
-sbatch scripts/monai_vis_seg.sh    # CONFIG=flexunet_b0_256 FOLDS="0 1" N_IMAGES=6 sbatch ...
+sbatch scripts/monai_vis_seg.sh    # CONFIG=unet_b0_256 FOLDS="0 1" N_IMAGES=6 sbatch ...
 
 # cost/performance sweep over the FlexibleUNet grid
 sbatch scripts/monai_sweep.sh      # or: python -u -m monai_preproc.sweep --out_dir results/monai_sweep
@@ -80,16 +90,20 @@ sbatch scripts/monai_sweep.sh      # or: python -u -m monai_preproc.sweep --out_
 ## Cost/performance sweep
 
 Two named grids live in `configs.py` (`GRIDS`): `default` (`DEFAULT_GRID`, the
-original mixed UNet-vs-FlexibleUNet comparison) and `flexunet` (`FLEXUNET_GRID`,
-the default of `monai_preproc.sweep` / `scripts/monai_sweep.sh`: FlexibleUNet
-with EfficientNet-B0…B4 backbones at 256–768 input — the only backbones with
-ImageNet weights in 2D; the first sweep showed plain UNet encoders cannot match
-them on the fundus crop mask). All grid configs use ImageNet-pretrained
-backbones (`pretrained=True`), matching the old pipeline's
-`encoder_weights="imagenet"`; checkpoints are always *loaded* with
+original mixed grid, kept for reference) and `arch` (`ARCH_GRID`, the default of
+`monai_preproc.sweep` / `scripts/monai_sweep.sh`): a grid search over **UNet vs
+UNet++** — `unet_*` = MONAI FlexibleUNet, `unetpp_*` = smp UnetPlusPlus — both
+with ImageNet-pretrained EfficientNet-B0/B1/B2/B4 encoders at 256/384/512/768
+input (16 backbone × size combos per arch, 32 configs total — image size is
+pushed to 768 even for the smallest backbone since latency barely depends on it).
+All entries use `pretrained=True` (matching the old pipeline's
+`encoder_weights="imagenet"`); checkpoints are always *loaded* with
 `pretrained=False` so no weights are downloaded at eval time. Each config is
-trained on all 5 folds and evaluated on the val folds (never trained on), with
-per-frame latency/params/FLOPs recorded.
+trained on the selected folds (`FOLDS="0 1"` in the shell script for a quick
+first pass, `FOLDS="0 1 2 3 4"` for the final full run; `--folds` in the CLI)
+and evaluated on the corresponding val folds (never trained on), with per-frame
+latency/params/FLOPs recorded. The loss is always the original plain Dice loss
+(a Dice+BCE variant was tried and did not help, so it was removed).
 
 Outputs in `--out_dir` (default `results/monai_sweep`):
 
@@ -103,24 +117,58 @@ Outputs in `--out_dir` (default `results/monai_sweep`):
   best-IoU 2×5 plots (`vis/`)
 - `eval/<config>/seg/` — per-fold eval detail (same CSV/plot format as `cropping/eval/`)
 
-### Shape-prior loss comparison
-
-The crop target is always an axis-aligned ellipse (the annotation CSV stores
-`center_x/center_y/radius_x/radius_y`), so `losses.py` adds `ellipse_shape_loss`
-— MSE between the soft ellipse parameters of the predicted probability map and
-those of the GT mask. Training uses `Dice + seg_shape_loss_weight *
-ellipse_shape_loss`; weight `0` is exactly the original loss. To compare old vs
-new loss in one sweep: `SHAPE_LOSS=100 sbatch scripts/monai_sweep.sh` — every
-config is additionally run as `<config>_shape100`, shown as separate rows in the
-CSVs and in orange in `overview.png`. To run *only* the shape-loss variants
-(not the plain configs), add `--only_shape_loss` (`ONLY_SHAPE=1` in the shell
-script).
+The sweep compares architectures only — the loss is fixed to the original plain
+Dice (an additional BCE term was tried and did not improve val IoU, so it was
+removed; no custom losses are used). In `overview.png`, UNet++ configs are orange
+and UNet configs blue.
 
 Extend or override a grid with a JSON file:
 `python -m monai_preproc.sweep --grid my_grid.json`, where the file is
 `{"my_config": {"seg_img_size": 384, "seg_backbone": "efficientnet-b0", ...}}`;
 `train.py` / `evaluate.py` / `vis_seg.py` take the same `--preset`/`--grid` flags
 to address configs by name.
+
+## Cls stage: informative-frame classifier grid search (separate files, separate folder)
+
+The cls stage never touches the seg sweep outputs and never (re-)trains the seg
+model. It is two files:
+
+1. **`monai_preproc/crop_inf.py`** (`scripts/monai_crop_inf.sh`) — the one-time crop
+   step. Takes the **chosen seg config's checkpoints as saved by the first grid
+   search** under `results/monai_sweep_full5/models/<seg_config>/seg/` (`--seg_config`,
+   default `unet_b1_768`; any `unetpp_*` UNet++ entry works too — the `.json` sidecars
+   pick the architecture) and crops every labeled raw frame with the seg model of its
+   **own val fold** (anti-leakage), mask = **largest connected component + ellipse
+   fit on that CC** (`eval_cc.fit_ellipse_on_cc`), square crop into
+   `results/monai_sweep_cls/crops/<seg_config>/<label>/` (the crops folder is kept
+   there). No training here — missing checkpoints are an error, not a retrain.
+2. **`monai_preproc/sweep_cls.py`** (`scripts/monai_sweep_cls.sh`) — the cls grid
+   search given the seg model name: reads the crops from
+   `<out_dir>/crops/<seg_config>/` and grid-searches the cls configs
+   (`CLS_ARCH_GRID`, preset `cls`: EfficientNet-b0/b1/b2/b4 at 256/384/512, all
+   ImageNet-pretrained). Writes its **own** `results/monai_sweep_cls/` folder with
+   `sweep_results.csv` (one row per cls config: `perf` = mean PR-AUC over the val
+   folds, `seg_config` column, cost = `latency_ms`/`params`/`flops`), `pareto.csv`
+   and `overview.png` (PR-AUC vs latency per frame — time and performance in one CSV
+   + one plot). `train_cls`: BCE, class-weighted sampler, TensorBoard, early
+   stopping, best-val-PR-AUC `cls_fold_<i>.pth` + sidecar — **no per-model plots**
+   for cls; `evaluate_cls`: acc/F1/precision/recall @0.5 + ROC-AUC/PR-AUC + cost
+   columns, CSVs only.
+
+```bash
+sbatch scripts/monai_crop_inf.sh                                # once: crops by SEG_CONFIG=unet_b1_768
+sbatch scripts/monai_sweep_cls.sh                               # cls grid, folds 0 1 (quick first pass)
+FOLDS="0 1 2 3 4" sbatch scripts/monai_sweep_cls.sh              # FINAL RUN: all 5 folds
+SEG_CONFIG=unetpp_b1_768 sbatch scripts/monai_crop_inf.sh       # a UNet++ seg model instead
+SEG_CONFIG=unetpp_b1_768 sbatch scripts/monai_sweep_cls.sh
+CLS_ONLY="cls_b4_512,cls_b1_384" EPOCHS=15 sbatch scripts/monai_sweep_cls.sh
+# or directly:
+python -u -m monai_preproc.crop_inf --seg_config unet_b1_768
+python -u -m monai_preproc.sweep_cls --seg_config unet_b1_768 --folds 0 1
+```
+
+Extend/override the cls grid with `--cls_grid my_cls_grid.json`
+(`{"my_cls": {"cls_backbone": "efficientnet-b2", ...}}`).
 
 ## Tests
 
@@ -130,5 +178,5 @@ python -m pytest tests/test_monai_preproc.py -q
 
 Covers val-transform parity with the albumentations chain, model forward + cost,
 checkpoint roundtrip, end-to-end seg train (TensorBoard events, early stopping,
-best-IoU plot) + eval on synthetic frames, the ellipse shape loss, and the sweep
-(CSV/pareto/overview outputs, shape-loss variants, `--plot_only`).
+best-IoU plot, TensorBoard events) + eval on synthetic frames, the UNet++ arch,
+and the sweep (CSV/pareto/overview outputs, `--plot_only`).
