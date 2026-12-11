@@ -233,6 +233,8 @@ def main(argv=None):
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--k", type=int, default=4, help="number of lens-size clusters for the swap groups")
+    ap.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES),
+                    help="which runs to execute, e.g. --modes normal (to re-run only the baselines)")
     ap.add_argument("--img_size", type=int, default=IMG_SIZE)
     ap.add_argument("--ann_csv", type=str, default="cropping/annotations_cropping_2025.csv")
     ap.add_argument("--splits_csv", type=str, default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
@@ -243,7 +245,7 @@ def main(argv=None):
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     rows = []
-    for mode in MODES:
+    for mode in args.modes:
         for cfg_name, spec in CONFIGS.items():
             run_dir = out_root / mode / cfg_name / f"fold_{args.fold}"
             res = train_one(spec["arch"], args.fold, args.ann_csv, args.splits_csv,
@@ -263,8 +265,14 @@ def main(argv=None):
                   f"Acc {metrics['val_acc']:.4f}")
 
     csv_path = out_root / "metrics_best_checkpoints.csv"
+    if csv_path.exists():  # merge: replace rows of re-run (model, mode, fold) combos
+        old = pd.read_csv(csv_path)
+        keys = [(r["model"], r["mode"], r["fold"]) for r in rows]
+        old = old[~old.apply(lambda r: (r["model"], r["mode"], r["fold"]) in keys,
+                             axis=1)]
+        rows = pd.concat([old, pd.DataFrame(rows)], ignore_index=True).to_dict("records")
     pd.DataFrame(rows).to_csv(csv_path, index=False)
-    print(f"wrote {csv_path}")
+    print(f"wrote {csv_path} ({len(rows)} rows total)")
     return rows
 
 
