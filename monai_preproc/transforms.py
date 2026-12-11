@@ -61,25 +61,28 @@ def seg_val_transforms(img_size):
     ])
 
 
-def seg_train_transforms(img_size):
+def seg_train_transforms(img_size, frame_size=1920):
     """MONAI equivalent of cropping.segmentation_pipeline.get_transforms(train=True):
-    RandomResizedCrop(0.8-1.0, square) approximated by random 80-100% spatial crop +
-    resize, horizontal/vertical flips (p=0.5), affine rotate +/-180 deg /
-    translate +/-5% / scale 0.95-1.05 (p=0.7), Gaussian blur (p=0.3),
+    RandomResizedCrop(0.8-1.0, square) approximated by random 80-100% spatial crop
+    OF THE INPUT FRAME (albu scale is relative to the input image, not img_size;
+    frames are square frame_size x frame_size, e.g. 1920) + resize to img_size,
+    horizontal/vertical flips (p=0.5), affine rotate +/-180 deg /
+    translate +/-5% of the frame / scale 0.95-1.05 (p=0.7), Gaussian blur (p=0.3),
     brightness/contrast +/-15% (p=0.5), ImageNet normalize."""
     s = int(img_size)
+    f = int(frame_size)
     return Compose([
         Lambdad(keys="image", func=hwc_to_chw),
         Lambdad(keys="mask", func=mask_add_channel),
-        RandSpatialCropd(keys=("image", "mask"), roi_size=(int(0.8 * s), int(0.8 * s)),
-                         max_roi_size=(s, s), random_size=True, random_center=True),
+        RandSpatialCropd(keys=("image", "mask"), roi_size=(int(0.8 * f), int(0.8 * f)),
+                         max_roi_size=(f, f), random_size=True, random_center=True),
         Resized(keys=("image", "mask"), spatial_size=(s, s),
                 mode=("bilinear", "nearest")),
         RandFlipd(keys=("image", "mask"), prob=0.5, spatial_axis=0),
         RandFlipd(keys=("image", "mask"), prob=0.5, spatial_axis=1),
         RandAffined(keys=("image", "mask"), prob=0.7,
                     rotate_range=(math.pi, math.pi),
-                    translate_range=(0.05 * s, 0.05 * s),
+                    translate_range=(0.05 * f, 0.05 * f),
                     scale_range=(0.95, 1.05),
                     mode=("bilinear", "nearest"), padding_mode="border"),
         RandGaussianSmoothd(keys="image", prob=0.3, sigma_x=(0.25, 1.0)),
