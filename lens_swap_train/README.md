@@ -34,6 +34,15 @@ chart over the folds + a mean+/-std summary:
 ```bash
 python -u -m lens_swap_train.aggregate            # -> results/metrics_barplot_val_iou.png + metrics_summary.csv
 ```
+
+Full-resolution re-evaluation (predicted masks upscaled to native 1920x1920, scored
+against the full-res GT; then largest-CC + ellipse-fit post-processing and scored
+again). Writes `eval_fullres.csv`, `eval_fullres_summary.csv` and one bar plot per
+metric with 8 bars (4 configs x raw/cc_ellipse), mean +/- std over the folds:
+
+```bash
+python -u -m lens_swap_train.eval_fullres          # reads results/metrics_best_checkpoints.csv
+```
 # cluster (A40devel, 1h):
 FOLD="0 1 2 3 4" EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 IMG_SIZE=256 sbatch scripts/lens_swap_train.sh   # add IMG_SIZE=128 to go smaller
 ```
