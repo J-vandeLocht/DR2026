@@ -81,7 +81,15 @@ def main(argv=None):
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    df = pd.read_csv(args.csv)
+    csv_path = Path(args.csv)
+    if not csv_path.exists():
+        for sub in ("seg", "cls"):
+            if (RESULTS_DIR / sub / csv_path.name).exists():
+                csv_path = RESULTS_DIR / sub / csv_path.name
+                break
+    df = pd.read_csv(csv_path)
+    if "stage" in df.columns and "model" not in df.columns:
+        raise SystemExit(f"no model column in {csv_path}")
     label = df["model"] + " / " + df["mode"]
     if "stage" in df.columns:
         label = df["stage"] + " " + label

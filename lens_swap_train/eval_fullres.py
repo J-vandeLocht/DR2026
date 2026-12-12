@@ -156,12 +156,15 @@ def main(argv=None):
     args = ap.parse_args(argv)
 
     out_dir = Path(args.out_dir)
-    runs = pd.read_csv(args.csv)
+    csv_path = Path(args.csv)
+    if not csv_path.exists() and (RESULTS_DIR / "seg" / csv_path.name).exists():
+        csv_path = RESULTS_DIR / "seg" / csv_path.name
+    runs = pd.read_csv(csv_path)
     if "stage" in runs.columns:  # skip cls rows
         runs = runs[runs["stage"] == "seg"]
     rows = []
     for _, run in runs.iterrows():
-        m = re.match(r"(unet|unetpp)_b0_(\d+)$", run["model"])
+        m = re.match(r"(unet|unetpp)_b0_(\d+)$", str(run["model"]))
         if not m:
             continue
         arch, img_size = m.group(1), int(m.group(2))
@@ -181,6 +184,9 @@ def main(argv=None):
               f"{summ['cc_ellipse'][0]['iou']:.4f}")
 
     df = pd.DataFrame(rows)
+    if df.empty:
+        raise SystemExit(f"no seg runs found in {csv_path} (stage column or model names) -- "
+                         f"check --csv; seg metrics live under results/seg/")
     csv_path = out_dir / "eval_fullres.csv"
     df.to_csv(csv_path, index=False)
     summary = (df.groupby(["model", "mode", "variant"])[METRICS]
