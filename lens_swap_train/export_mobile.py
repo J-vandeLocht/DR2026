@@ -54,7 +54,7 @@ def export_onnx(checkpoint, out_path, stage, arch, img_size, device="cpu"):
     model = _build(stage, arch).to(device).eval()
     model.load_state_dict(torch.load(checkpoint, map_location=device))
     dummy = torch.zeros(1, 3, img_size, img_size, device=device)
-    torch.onnx.export(model, dummy, str(out_path), input_names=["image"],
+    torch.onnx.export(model, dummy, str(out_path), input_names=["input"],
                       output_names=["logits"], opset_version=17,
                       dynamic_axes={"image": {0: "batch"}, "logits": {0: "batch"}})
     return out_path

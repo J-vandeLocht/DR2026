@@ -91,9 +91,9 @@ class Pipeline(private val context: Context) {
         return f.absolutePath
     }
 
-    /** Input spatial size S of a [1,3,S,S] ONNX input named "input". */
+    /** Input spatial size S of the first [1,3,S,S] ONNX input. */
     private fun inputSizeOf(session: OrtSession): Int {
-        val info = session.inputInfo["input"]!!.info
+        val info = session.inputInfo.values.first().info
         val shape = (info as ai.onnxruntime.TensorInfo).shape
         return shape[2].toInt()
     }
