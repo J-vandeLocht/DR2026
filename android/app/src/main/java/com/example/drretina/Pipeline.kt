@@ -86,9 +86,8 @@ class Pipeline(private val context: Context) {
 
     fun assetFilePath(name: String): String {
         val f = File(context.filesDir, name)
-        if (!f.exists()) {
-            context.assets.open(name).use { input -> FileOutputStream(f).use { out -> input.copyTo(out) } }
-        }
+        // always re-copy: a stale file from a previous model version must not win
+        context.assets.open(name).use { input -> FileOutputStream(f).use { out -> input.copyTo(out) } }
         return f.absolutePath
     }
 
