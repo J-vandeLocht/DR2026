@@ -29,7 +29,7 @@ EPOCHS=${EPOCHS:-}
 PATIENCE=${PATIENCE:-}
 BATCH_SIZE=${BATCH_SIZE:-}
 LR=${LR:-}
-K=${K:-4}                    # number of lens-size clusters for the swap groups
+K=${K:-10}                   # number of lens-size clusters for the swap groups (seg and cls)
 MODES=${MODES:-}              # e.g. MODES="normal" re-runs only the baseline runs
 STAGE=${STAGE:-both}        # seg | cls | both
 IMG_SIZES=${IMG_SIZES:-"256 128"}

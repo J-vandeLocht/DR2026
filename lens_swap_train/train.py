@@ -384,7 +384,7 @@ def main(argv=None):
     ap.add_argument("--amp", action="store_true")
     ap.add_argument("--num_workers", type=int, default=4)
     ap.add_argument("--seed", type=int, default=42)
-    ap.add_argument("--k", type=int, default=4, help="number of lens-size clusters for the swap groups")
+    ap.add_argument("--k", type=int, default=10, help="number of lens-size clusters for the swap groups (seg and cls)")
     ap.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES),
                     help="which runs to execute, e.g. --modes normal (to re-run only the baselines)")
     ap.add_argument("--img_sizes", type=int, nargs="+", default=list(DEFAULT_IMG_SIZES),

@@ -64,7 +64,7 @@ def load_rgb_checked(img_dir, filename):
 
 
 class SwapFundusDataset(Dataset):
-    def __init__(self, df, img_dir, transform=None, swap=False, k=4, seed=0):
+    def __init__(self, df, img_dir, transform=None, swap=False, k=10, seed=0):
         self.df = df.reset_index(drop=True)
         self.img_dir = Path(img_dir)
         self.transform = transform
