@@ -240,7 +240,7 @@ def load_info_fold(info_split_csv, fold, split):
 
 
 def train_cls_one(fold, info_split_csv, cls_img_dir, ellipses_csv, out_dir, swap,
-                  img_size, epochs=10, batch_size=16, lr=1e-4, patience=3,
+                  img_size, epochs=10, batch_size=16, lr=1e-4, patience=3, k=10,
                   num_workers=4, device=None, seed=42, log=print):
     """One cls run, mirroring informative_frames/classify_frames.py: same split CSV,
     same CLAHE/flip/rot90 transforms (monai_preproc cls_*_transforms mirror them),
@@ -259,9 +259,9 @@ def train_cls_one(fold, info_split_csv, cls_img_dir, ellipses_csv, out_dir, swap
     train_df = load_info_fold(info_split_csv, fold, "train")
     val_df = load_info_fold(info_split_csv, fold, "val")
     train_ds = SwapClsDataset(train_df, cls_img_dir, ellipses_csv,
-                              cls_train_transforms(img_size), swap=swap, seed=seed)
+                              cls_train_transforms(img_size), swap=swap, k=k, seed=seed)
     val_ds = SwapClsDataset(val_df, cls_img_dir, ellipses_csv,
-                            cls_val_transforms(img_size), swap=False, seed=seed)
+                            cls_val_transforms(img_size), swap=False, k=k, seed=seed)
     log(f"fold={fold} cls mode={'special' if swap else 'normal'}: {len(train_ds)} train / "
         f"{len(val_ds)} val crops (img_size={img_size}, efficientnet-b0)")
 
@@ -437,7 +437,7 @@ def main(argv=None):
                                         swap=(mode == "special"), img_size=img_size,
                                         epochs=args.cls_epochs,
                                         batch_size=args.cls_batch_size, lr=args.lr,
-                                        patience=args.patience,
+                                        patience=args.patience, k=args.k,
                                         num_workers=args.num_workers, seed=args.seed)
                     metrics = evaluate_cls_best(fold, args.info_split_csv, args.cls_img_dir,
                                                 args.ellipses_csv, res["model"], img_size,
