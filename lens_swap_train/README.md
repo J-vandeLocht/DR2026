@@ -24,8 +24,9 @@ and `results/metrics_best_checkpoints.csv` with the val metrics of each run's
 best checkpoint.
 
 ```bash
-python -u -m lens_swap_train.train --fold 0            # all 2 archs x 2 modes, 40 epochs
-python -u -m lens_swap_train.train --fold 0 --epochs 5 # smoke run
+python -u -m lens_swap_train.train --folds 0          # all 2 archs x 2 modes, 40 epochs
+python -u -m lens_swap_train.train --folds 0 1 2 3 4  # all 5 folds
+python -u -m lens_swap_train.train --folds 0 --epochs 5 # smoke run
 # cluster (A40devel, 1h):
-FOLD=0 EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 sbatch scripts/lens_swap_train.sh
+FOLD="0 1 2 3 4" EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 IMG_SIZE=256 sbatch scripts/lens_swap_train.sh   # add IMG_SIZE=128 to go smaller
 ```

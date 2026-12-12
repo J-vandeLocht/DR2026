@@ -16,8 +16,8 @@ Everything happens inside this folder: results/<mode>/<config>/fold_<fold>/
 (checkpoint, log, vis) and results/metrics_best_checkpoints.csv with the val
 metrics of each run's best checkpoint.
 
-    python -u -m lens_swap_train.train --fold 0
-    python -u -m lens_swap_train.train --fold 0 --epochs 5   # smoke run
+    python -u -m lens_swap_train.train --folds 0
+    python -u -m lens_swap_train.train --folds 0 --epochs 5   # smoke run
 """
 
 import argparse
@@ -43,10 +43,7 @@ from .data import SwapFundusDataset
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 IMG_SIZE = 256
 # model is the only thing that differs from cropping/ (which uses UnetPlusPlus-b4@768)
-CONFIGS = {
-    "unet_b0_256": {"arch": "unet"},
-    "unetpp_b0_256": {"arch": "unetpp"},
-}
+ARCHS = {"unet": "unet", "unetpp": "unetpp"}  # run name: f"{tag}_b0_{img_size}"
 MODES = ("special", "normal")  # experimental lens-swap runs first
 
 
@@ -223,7 +220,8 @@ def evaluate_best(arch, fold, ann_csv, splits_csv, img_dir, model_path, batch_si
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--fold", type=int, default=0)
+    ap.add_argument("--folds", type=int, nargs="+", default=[0],
+                    help="fold indices to run, e.g. --folds 0 1 2 3 4 for all 5 folds")
     ap.add_argument("--epochs", type=int, default=40)
     ap.add_argument("--batch_size", type=int, default=4)
     ap.add_argument("--lr", type=float, default=1e-4)
@@ -245,24 +243,26 @@ def main(argv=None):
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     rows = []
-    for mode in args.modes:
-        for cfg_name, spec in CONFIGS.items():
-            run_dir = out_root / mode / cfg_name / f"fold_{args.fold}"
-            res = train_one(spec["arch"], args.fold, args.ann_csv, args.splits_csv,
-                            args.img_dir, run_dir, swap=(mode == "special"),
-                            epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-                            patience=args.patience, amp=args.amp,
-                            num_workers=args.num_workers, img_size=args.img_size,
-                            seed=args.seed)
-            metrics = evaluate_best(spec["arch"], args.fold, args.ann_csv, args.splits_csv,
-                                    args.img_dir, res["model"], batch_size=args.batch_size,
-                                    num_workers=args.num_workers, img_size=args.img_size)
-            rows.append({"model": cfg_name, "mode": mode, "fold": args.fold,
-                         "best_epoch": res["best_epoch"] + 1, "epochs_run": res["epochs_run"],
-                         "checkpoint": res["model"], **metrics})
-            print(f"{cfg_name} / {mode}: best epoch {res['best_epoch'] + 1} "
-                  f"IoU {metrics['val_iou']:.4f} Dice {metrics['val_dice']:.4f} "
-                  f"Acc {metrics['val_acc']:.4f}")
+    for fold in args.folds:
+        for mode in args.modes:
+            for tag, arch in ARCHS.items():
+                cfg_name = f"{tag}_b0_{args.img_size}"
+                run_dir = out_root / mode / cfg_name / f"fold_{fold}"
+                res = train_one(arch, fold, args.ann_csv, args.splits_csv,
+                                args.img_dir, run_dir, swap=(mode == "special"),
+                                epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
+                                patience=args.patience, amp=args.amp,
+                                num_workers=args.num_workers, img_size=args.img_size,
+                                seed=args.seed)
+                metrics = evaluate_best(arch, fold, args.ann_csv, args.splits_csv,
+                                        args.img_dir, res["model"], batch_size=args.batch_size,
+                                        num_workers=args.num_workers, img_size=args.img_size)
+                rows.append({"model": cfg_name, "mode": mode, "fold": fold,
+                             "best_epoch": res["best_epoch"] + 1, "epochs_run": res["epochs_run"],
+                             "checkpoint": res["model"], **metrics})
+                print(f"fold {fold} {cfg_name} / {mode}: best epoch {res['best_epoch'] + 1} "
+                      f"IoU {metrics['val_iou']:.4f} Dice {metrics['val_dice']:.4f} "
+                      f"Acc {metrics['val_acc']:.4f}")
 
     csv_path = out_root / "metrics_best_checkpoints.csv"
     if csv_path.exists():  # merge: replace rows of re-run (model, mode, fold) combos

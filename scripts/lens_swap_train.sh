@@ -24,17 +24,18 @@ cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
 OUT_DIR=${OUT_DIR:-lens_swap_train/results}
-FOLD=${FOLD:-0}
+FOLD=${FOLD:-0}             # single fold, or: FOLD="0 1 2 3 4" for all 5 folds
 EPOCHS=${EPOCHS:-}
 PATIENCE=${PATIENCE:-}
 BATCH_SIZE=${BATCH_SIZE:-}
 LR=${LR:-}
 K=${K:-4}                    # number of lens-size clusters for the swap groups
 MODES=${MODES:-}              # e.g. MODES="normal" re-runs only the baseline runs
+IMG_SIZE=${IMG_SIZE:-256}    # input resolution, e.g. IMG_SIZE=128
 NUM_WORKERS=${NUM_WORKERS:-8}
 
-CMD=(python -u -m lens_swap_train.train --fold "$FOLD" --k "$K" --out_dir "$OUT_DIR"
-     --num_workers "$NUM_WORKERS")
+CMD=(python -u -m lens_swap_train.train --folds $FOLD --k "$K" --img_size "$IMG_SIZE"
+     --out_dir "$OUT_DIR" --num_workers "$NUM_WORKERS")
 if [ -n "$MODES" ]; then CMD+=(--modes $MODES); fi
 if [ -n "$EPOCHS" ]; then CMD+=(--epochs "$EPOCHS"); fi
 if [ -n "$PATIENCE" ]; then CMD+=(--patience "$PATIENCE"); fi
