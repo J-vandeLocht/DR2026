@@ -127,7 +127,15 @@ class SwapClsDataset(Dataset):
         if dropped:
             print(f"WARNING: {dropped}/{len(df)} cls rows without a predicted lens "
                   f"ellipse -- skipped")
-        self.img_dir = Path(img_dir)
+        img_dir = Path(img_dir)
+        keep = [i for i, fn in enumerate(self.df["filename"])
+                if (img_dir / fn).exists()]
+        missing = len(self.df) - len(keep)
+        if missing:
+            print(f"WARNING: {missing}/{len(self.df)} cls frames not found in {img_dir} "
+                  f"-- skipped")
+            self.df = self.df.iloc[keep].reset_index(drop=True)
+        self.img_dir = img_dir
         self.transform = transform
         self.swap = swap
         self.rng = np.random.RandomState(seed)
