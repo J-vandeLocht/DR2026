@@ -31,15 +31,18 @@ BATCH_SIZE=${BATCH_SIZE:-}
 LR=${LR:-}
 K=${K:-4}                    # number of lens-size clusters for the swap groups
 MODES=${MODES:-}              # e.g. MODES="normal" re-runs only the baseline runs
-IMG_SIZE=${IMG_SIZE:-256}    # input resolution, e.g. IMG_SIZE=128
+STAGE=${STAGE:-both}        # seg | cls | both
+IMG_SIZES=${IMG_SIZES:-"256 128"}
 NUM_WORKERS=${NUM_WORKERS:-8}
 
-CMD=(python -u -m lens_swap_train.train --folds $FOLD --k "$K" --img_size "$IMG_SIZE"
-     --out_dir "$OUT_DIR" --num_workers "$NUM_WORKERS")
+CMD=(python -u -m lens_swap_train.train --stage "$STAGE" --folds $FOLD --k "$K"
+     --img_sizes $IMG_SIZES --out_dir "$OUT_DIR" --num_workers "$NUM_WORKERS")
 if [ -n "$MODES" ]; then CMD+=(--modes $MODES); fi
 if [ -n "$EPOCHS" ]; then CMD+=(--epochs "$EPOCHS"); fi
+if [ -n "$CLS_EPOCHS" ]; then CMD+=(--cls_epochs "$CLS_EPOCHS"); fi
 if [ -n "$PATIENCE" ]; then CMD+=(--patience "$PATIENCE"); fi
 if [ -n "$BATCH_SIZE" ]; then CMD+=(--batch_size "$BATCH_SIZE"); fi
+if [ -n "$CLS_BATCH_SIZE" ]; then CMD+=(--cls_batch_size "$CLS_BATCH_SIZE"); fi
 if [ -n "$LR" ]; then CMD+=(--lr "$LR"); fi
 
 echo "Running: ${CMD[*]}"

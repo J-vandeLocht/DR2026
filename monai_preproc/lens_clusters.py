@@ -50,11 +50,16 @@ def kmeans_2d(points, k, seed=0, iters=100):
     """
     rng = np.random.RandomState(seed)
     n = len(points)
+    k = min(k, n)  # never more clusters than points
     first = rng.randint(n)
     centers = [points[first]]
     for _ in range(1, k):
         d = np.min(((points[:, None, :] - np.array(centers)[None, :, :]) ** 2).sum(-1), axis=1)
-        centers.append(points[rng.choice(n, p=d / d.sum())])
+        total = d.sum()
+        if total <= 0:  # all remaining points identical to a center
+            centers.append(points[rng.randint(n)])
+        else:
+            centers.append(points[rng.choice(n, p=d / total)])
     centers = np.array(centers)
     labels = np.zeros(n, dtype=int)
     for _ in range(iters):
@@ -75,6 +80,7 @@ def cluster_annotations(df, k, seed=0):
     Adds columns: cluster, r_mean. Returns (df, centers) with centers sorted
     by mean radius so cluster 0 is the smallest lens."""
     pts = df[["radius_x", "radius_y"]].to_numpy(dtype=float)
+    k = min(k, len(df))  # never more clusters than points
     labels, centers = kmeans_2d(pts, k, seed=seed)
     order = np.argsort(centers.mean(axis=1))
     remap = np.empty(k, dtype=int)

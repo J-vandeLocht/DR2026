@@ -24,12 +24,16 @@ import pandas as pd
 from monai_preproc.lens_clusters import cluster_colors
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-METRICS = ["val_iou", "val_dice", "val_acc"]
+METRICS = ["val_iou", "val_dice", "val_acc", "val_pr_auc", "val_roc_auc"]
 
 
 def plot_bars(df, metric, out_png):
     df = df.copy()
-    df["config"] = df["model"] + " / " + df["mode"]
+    df = df.dropna(subset=[metric])
+    label = df["model"] + " / " + df["mode"]
+    if "stage" in df.columns:
+        label = df["stage"] + " " + label
+    df["config"] = label
     configs = sorted(df["config"].unique())
     folds = sorted(df["fold"].unique())
     colors = cluster_colors(len(configs))
@@ -78,7 +82,11 @@ def main(argv=None):
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     df = pd.read_csv(args.csv)
-    df["config"] = df["model"] + " / " + df["mode"]
+    label = df["model"] + " / " + df["mode"]
+    if "stage" in df.columns:
+        label = df["stage"] + " " + label
+    df["config"] = label
+    df = df.dropna(subset=[args.metric])
 
     summary = (df.groupby("config")[args.metric]
                .agg(["mean", "std", "min", "max", "count"])

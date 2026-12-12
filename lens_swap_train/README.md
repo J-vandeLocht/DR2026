@@ -1,48 +1,43 @@
 # lens_swap_train
 
-Lens-swap augmentation experiment for the fundus-cropping model: UNet-B0
-(`unet_b0_256`, smp.Unet on ImageNet EfficientNet-B0) vs UNet++-B0
-(`unetpp_b0_256`, smp.UnetPlusPlus on B0), both at 256x256, each trained twice:
+Lens-swap experiment for both stages of the DR pipeline, normal vs special:
 
-- **normal** — exactly `cropping/train_segmentation.py`: same folds
-  (`load_fold`), same `FundusDataset` loading, the same albumentations transforms
-  (`cropping.segmentation_pipeline.get_transforms`), smp DiceLoss, Adam, AMP,
-  micro-IoU validation, best-val-IoU checkpoint `seg_fold_<fold>.pth` +
-  `seg_fold_<fold>_log.json`.
-- **special** — identical, except `SwapFundusDataset` first warps each training
-  frame's lens into a same-cluster frame (`monai_preproc.lens_clusters` +
-  `monai_preproc.lens_swap.swap_lens`), i.e. swaps the background; the GT mask
-  becomes the host frame's ellipse. Self-swap (no-op) is allowed.
+- **seg** — UNet-B0 (`unet_b0_<S>`, smp.Unet on ImageNet EfficientNet-B0) vs
+  UNet++-B0 (`unetpp_b0_<S>`, smp.UnetPlusPlus on B0) at S ∈ {256, 128}.
+  Mirrors `cropping/train_segmentation.py` + `cropping/evaluate_segmentation.py`
+  100% (folds, FundusDataset-style loading, the same albumentations transforms,
+  smp DiceLoss, Adam/AMP, micro-IoU, best-val-IoU `seg_fold_<fold>.pth` + log,
+  per-image IoU/Dice/acc micro+macro eval). Only the model and the swap differ.
+- **cls** — EfficientNet-B0 (`cls_b0_<S>`) at S ∈ {256, 128}. Mirrors
+  `informative_frames/classify_frames.py` (info split CSV, CLAHE/flip/rot90
+  transforms, class-weighted sampler, BCEWithLogitsLoss, Adam + StepLR, val
+  PR-AUC/ROC-AUC/acc/F1, best-PR-AUC `cls_fold_<fold>.pth` + log).
 
-The only differences from `cropping/` are the model (B0 @256 instead of
-UnetPlusPlus-B4 @768) and the swap augmentation. Eval mirrors
-`cropping/evaluate_segmentation.py` (per-image IoU/Dice/acc, micro + macro).
+**special mode** swaps the lens into a same-cluster frame (k-means on
+lens radii): for seg the GT mask becomes the host ellipse; for cls the crop is
+taken around the pasted lens and the **label stays the donor lens frame's
+label**, so the informative label remains true. Self-swap (no-op) is allowed.
+Val is never swapped. Early stopping (patience) and TensorBoard are on top of
+the cropping/classify loops.
 
 All outputs stay inside this folder under `results/`:
-`results/<mode>/<config>/fold_<fold>/` (checkpoint, log, `vis/augmentation_preview.png`)
-and `results/metrics_best_checkpoints.csv` with the val metrics of each run's
-best checkpoint.
+`results/<stage>/<mode>/<config>/fold_<fold>/` (checkpoint, log, runs/, vis/),
+`results/metrics_best_checkpoints.csv` (stage column, best-checkpoint metrics,
+merged across re-runs), plus `aggregate.py` / `eval_fullres.py` /
+`export_mobile.py` outputs.
 
 ```bash
-python -u -m lens_swap_train.train --folds 0          # all 2 archs x 2 modes, 40 epochs
-python -u -m lens_swap_train.train --folds 0 1 2 3 4  # all 5 folds
-python -u -m lens_swap_train.train --folds 0 --epochs 5 # smoke run
+# 1. lens ellipses for the raw informative frames (needed by the cls stage):
+python -u -m lens_swap_train.predict_ellipses \
+  --checkpoint lens_swap_train/results/seg/special/unet_b0_128/fold_0/seg_fold_0.pth \
+  --img_dir data/informative_frames/frames_raw_extract     # -> results/lens_ellipses.csv
 
-After the runs: aggregate the metrics CSV (20 rows = 4 configs x 5 folds) into a bar
-chart over the folds + a mean+/-std summary:
+# 2. train both stages, all folds, both sizes, both modes:
+FOLD="0 1 2 3 4" sbatch scripts/lens_swap_train.sh        # STAGE=both IMG_SIZES="256 128" by default
+STAGE=cls FOLD=0 sbatch scripts/lens_swap_train.sh        # cls only
 
-```bash
-python -u -m lens_swap_train.aggregate            # -> results/metrics_barplot_val_iou.png + metrics_summary.csv
-```
-
-Full-resolution re-evaluation (predicted masks upscaled to native 1920x1920, scored
-against the full-res GT; then largest-CC + ellipse-fit post-processing and scored
-again). Writes `eval_fullres.csv`, `eval_fullres_summary.csv` and one bar plot per
-metric with 8 bars (4 configs x raw/cc_ellipse), mean +/- std over the folds:
-
-```bash
-python -u -m lens_swap_train.eval_fullres          # reads results/metrics_best_checkpoints.csv
-```
-# cluster (A40devel, 1h):
-FOLD="0 1 2 3 4" EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 IMG_SIZE=256 sbatch scripts/lens_swap_train.sh   # add IMG_SIZE=128 to go smaller
+# 3. aggregate + full-res eval + android export:
+python -u -m lens_swap_train.aggregate                    # bar plots over folds + summary CSV
+python -u -m lens_swap_train.eval_fullres                 # native 1920x1920 eval + CC/ellipse bars
+python -u -m lens_swap_train.export_mobile --checkpoint results/seg/special/unet_b0_128/fold_0/seg_fold_0.pth --fold 0
 ```

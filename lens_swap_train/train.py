@@ -1,23 +1,27 @@
-"""Lens-swap experiment: UNet-B0 vs UNet++-B0 at 256x256, normal vs lens-swap.
+"""Lens-swap experiment: seg (UNet-B0 vs UNet++-B0) and cls (EfficientNet-B0),
+each at 256 and 128, normal vs lens-swap.
 
-This mirrors cropping/train_segmentation.py and cropping/evaluate_segmentation.py
-100% -- same load_fold, same FundusDataset-style loading, the SAME albumentations
-transforms (cropping.segmentation_pipeline.get_transforms), same smp DiceLoss,
-same Adam/AMP loop, same smp.metrics micro-IoU validation, same best-val-IoU
-checkpoint seg_fold_<fold>.pth + seg_fold_<fold>_log.json, same per-image
-eval metrics (IoU/Dice/acc, micro + macro). The ONLY differences from cropping:
+seg mirrors cropping/train_segmentation.py + cropping/evaluate_segmentation.py
+100% (same folds, FundusDataset-style loading, the SAME albumentations
+transforms, smp DiceLoss, Adam/AMP, smp.metrics micro-IoU, best-val-IoU
+seg_fold_<fold>.pth + log, per-image IoU/Dice/acc micro+macro); the only
+differences from cropping/ are the model (smp.Unet / smp.UnetPlusPlus, b0) and
+the "special" lens-swap mode (SwapFundusDataset warps the frame's lens into a
+same-cluster frame before the transform).
 
-  * the model: smp.Unet ("unet_b0_256") or smp.UnetPlusPlus ("unetpp_b0_256"),
-    both efficientnet-b0/imagenet at 256x256 (cropping uses UnetPlusPlus-b4@768)
-  * the "special" mode: SwapFundusDataset additionally warps each training
-    frame's lens into a same-cluster frame before the transform
+cls mirrors informative_frames/classify_frames.py (info split CSV, CLAHE/flip/
+rot90 transforms via monai_preproc cls_*_transforms, EfficientNet-B0 1-logit
+head, class-weighted sampler, BCEWithLogitsLoss, Adam + StepLR, val
+PR-AUC/ROC-AUC/acc/F1, best-PR-AUC cls_fold_<fold>.pth + log). In "special" mode
+SwapClsDataset swaps the background and keeps the DONOR lens frame's label, so
+the informative label stays true.
 
-Everything happens inside this folder: results/<mode>/<config>/fold_<fold>/
-(checkpoint, log, vis) and results/metrics_best_checkpoints.csv with the val
+Everything happens inside this folder: results/<stage>/<mode>/<config>/fold_<fold>/
+and results/metrics_best_checkpoints.csv (with a stage column) holding the val
 metrics of each run's best checkpoint.
 
-    python -u -m lens_swap_train.train --folds 0
-    python -u -m lens_swap_train.train --folds 0 --epochs 5   # smoke run
+    python -u -m lens_swap_train.train --stage both --folds 0 1 2 3 4
+    python -u -m lens_swap_train.train --stage cls --folds 0 --img_sizes 128 --epochs 5
 """
 
 import argparse
@@ -32,18 +36,23 @@ import numpy as np
 import pandas as pd
 import torch
 import segmentation_models_pytorch as smp
-from torch.utils.data import DataLoader
+from sklearn.metrics import (accuracy_score, auc, f1_score, precision_recall_curve,
+                             precision_score, recall_score, roc_auc_score)
+from torch.utils.data import DataLoader, WeightedRandomSampler
 from torch.utils.tensorboard import SummaryWriter
+from torchvision import models as tv_models
 
 from cropping.segmentation_pipeline import get_transforms
 from cropping.train_segmentation import load_fold, seed_everything
+from monai_preproc.transforms import cls_train_transforms, cls_val_transforms
 
-from .data import SwapFundusDataset
+from .data import SwapClsDataset, SwapFundusDataset
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
-IMG_SIZE = 256
-# model is the only thing that differs from cropping/ (which uses UnetPlusPlus-b4@768)
-ARCHS = {"unet": "unet", "unetpp": "unetpp"}  # run name: f"{tag}_b0_{img_size}"
+DEFAULT_IMG_SIZES = (256, 128)
+# seg models (the only thing that differs from cropping/, which uses UnetPlusPlus-b4@768);
+# cls always uses EfficientNet-B0. Run names: f"{tag}_b0_{img_size}" / f"cls_b0_{img_size}"
+SEG_ARCHS = {"unet": "unet", "unetpp": "unetpp"}
 MODES = ("special", "normal")  # experimental lens-swap runs first
 
 
@@ -86,7 +95,7 @@ def save_augmentation_preview(train_df, img_dir, img_size, out_dir, swap, n=4, s
 
 def train_one(arch, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=40,
               batch_size=4, lr=1e-4, patience=3, amp=False, num_workers=4,
-              img_size=IMG_SIZE, device=None, seed=42, log=print):
+              img_size=DEFAULT_IMG_SIZES[0], device=None, seed=42, log=print):
     """One training run, mirroring cropping.train_segmentation.main per fold:
     same folds, transforms, loss, optimizer, AMP, val micro-IoU and
     best-val-IoU checkpointing (seg_fold_<fold>.pth + seg_fold_<fold>_log.json).
@@ -182,7 +191,7 @@ def train_one(arch, fold, ann_csv, splits_csv, img_dir, out_dir, swap, epochs=40
 
 
 def evaluate_best(arch, fold, ann_csv, splits_csv, img_dir, model_path, batch_size=4,
-                  num_workers=4, img_size=IMG_SIZE, device=None, log=print):
+                  num_workers=4, img_size=DEFAULT_IMG_SIZES[0], device=None, log=print):
     """Mirror of cropping.evaluate_segmentation on one fold's val split:
     per-image tp/fp/fn/tn via smp.metrics.get_stats, IoU/Dice/acc (micro + macro)."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
@@ -217,9 +226,152 @@ def evaluate_best(arch, fold, ann_csv, splits_csv, img_dir, model_path, batch_si
             "val_dice_macro": macro["dice"], "val_acc_macro": macro["acc"]}
 
 
+def build_cls_model():
+    """EfficientNet-B0 with a 1-logit head, as in monai_preproc.models.build_cls_model
+    (informative_frames.classify_frames.py uses B4; B0 is enough here)."""
+    model = tv_models.efficientnet_b0(weights=tv_models.EfficientNet_B0_Weights.DEFAULT)
+    model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, 1)
+    return model
+
+
+def load_info_fold(info_split_csv, fold, split):
+    df = pd.read_csv(info_split_csv)
+    return df[(df["fold"] == fold) & (df["split"] == split)].reset_index(drop=True)
+
+
+def train_cls_one(fold, info_split_csv, cls_img_dir, ellipses_csv, out_dir, swap,
+                  img_size, epochs=10, batch_size=16, lr=1e-4, patience=3,
+                  num_workers=4, device=None, seed=42, log=print):
+    """One cls run, mirroring informative_frames/classify_frames.py: same split CSV,
+    same CLAHE/flip/rot90 transforms (monai_preproc cls_*_transforms mirror them),
+    EfficientNet-B0 1-logit head, class-weighted sampler, BCEWithLogitsLoss, Adam +
+    StepLR(3, 0.1), val PR-AUC/ROC-AUC/acc/F1, best-PR-AUC checkpoint
+    cls_fold_<fold>.pth + log json. On top: early stopping (patience) + TensorBoard.
+    swap=True swaps the lens into a same-cluster frame; the LABEL stays the donor
+    lens frame's label (SwapClsDataset)."""
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device.type == "cuda":
+        torch.backends.cudnn.benchmark = True
+    seed_everything(seed)
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    train_df = load_info_fold(info_split_csv, fold, "train")
+    val_df = load_info_fold(info_split_csv, fold, "val")
+    train_ds = SwapClsDataset(train_df, cls_img_dir, ellipses_csv,
+                              cls_train_transforms(img_size), swap=swap, seed=seed)
+    val_ds = SwapClsDataset(val_df, cls_img_dir, ellipses_csv,
+                            cls_val_transforms(img_size), swap=False, seed=seed)
+    log(f"fold={fold} cls mode={'special' if swap else 'normal'}: {len(train_ds)} train / "
+        f"{len(val_ds)} val crops (img_size={img_size}, efficientnet-b0)")
+
+    train_labels = train_df["label"].to_numpy()
+    counts = np.array([len(np.where(train_labels == t)[0]) for t in np.unique(train_labels)])
+    weights = torch.from_numpy(np.array([1.0 / counts[t] for t in train_labels]))
+    sampler = WeightedRandomSampler(weights.type("torch.DoubleTensor"), len(weights))
+    train_loader = DataLoader(train_ds, batch_size=batch_size, sampler=sampler,
+                              num_workers=num_workers)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers)
+
+    model = build_cls_model().to(device)
+    criterion = torch.nn.BCEWithLogitsLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=lr)
+    scheduler = torch.optim.lr_scheduler.StepLR(optimizer, step_size=3, gamma=0.1)
+    writer = SummaryWriter(log_dir=str(out_dir / "runs" / f"fold_{fold}"))
+    model_save_path = out_dir / f"cls_fold_{fold}.pth"
+    log_path = out_dir / f"cls_fold_{fold}_log.json"
+
+    best_pr_auc, best_epoch, since_best, history = -1.0, -1, 0, []
+    for epoch in range(epochs):
+        model.train()
+        running = 0.0
+        for imgs, lbls in train_loader:
+            imgs, lbls = imgs.to(device), lbls.to(device).float().view(-1, 1)
+            optimizer.zero_grad()
+            loss = criterion(model(imgs), lbls)
+            loss.backward()
+            optimizer.step()
+            running += loss.item()
+        t_loss = running / len(train_loader)
+
+        model.eval()
+        y_true, y_probs, v_loss = [], [], 0.0
+        with torch.no_grad():
+            for imgs, lbls in val_loader:
+                imgs, lbls = imgs.to(device), lbls.to(device).float().view(-1, 1)
+                out = model(imgs)
+                v_loss += criterion(out, lbls).item()
+                y_probs.extend(torch.sigmoid(out).cpu().numpy())
+                y_true.extend(lbls.cpu().numpy())
+        v_loss /= len(val_loader)
+        y_true, y_probs = np.array(y_true), np.array(y_probs)
+        y_pred = (y_probs > 0.5).astype(float)
+        acc = accuracy_score(y_true, y_pred)
+        f1 = f1_score(y_true, y_pred, zero_division=0)
+        roc = roc_auc_score(y_true, y_probs) if len(np.unique(y_true)) > 1 else 0.5
+        p_curve, r_curve, _ = precision_recall_curve(y_true, y_probs)
+        pr_auc = auc(r_curve, p_curve)
+        history.append({"epoch": epoch, "train_loss": float(t_loss), "val_loss": float(v_loss),
+                        "acc": float(acc), "f1": float(f1), "roc_auc": float(roc),
+                        "pr_auc": float(pr_auc)})
+        writer.add_scalar("Loss/train", t_loss, epoch)
+        writer.add_scalar("Metrics/PR_AUC", pr_auc, epoch)
+        writer.add_scalar("Metrics/ROC_AUC", roc, epoch)
+        scheduler.step()
+        log(f"Fold {fold} Ep {epoch + 1}/{epochs} | PR-AUC {pr_auc:.4f} | ROC-AUC {roc:.4f} | "
+            f"F1 {f1:.4f} | Loss {v_loss:.4f}")
+
+        if pr_auc > best_pr_auc:
+            best_pr_auc, best_epoch, since_best = pr_auc, epoch, 0
+            torch.save(model.state_dict(), model_save_path)
+            writer.add_scalar("best/PR_AUC", best_pr_auc, epoch)
+            log(f"   -> New Best PR-AUC! Saved {model_save_path}")
+        else:
+            since_best += 1
+            if patience > 0 and since_best >= patience:
+                log(f"   -> early stopping: PR-AUC did not improve for {patience} epochs")
+                break
+    writer.close()
+    with open(log_path, "w") as f:
+        json.dump({"fold": fold, "epochs": epochs, "epochs_run": len(history),
+                   "best_epoch": best_epoch, "best_val_pr_auc": best_pr_auc,
+                   "history": history}, f, indent=2)
+    return {"fold": fold, "best_val_pr_auc": best_pr_auc, "best_epoch": best_epoch,
+            "epochs_run": len(history), "model": str(model_save_path)}
+
+
+def evaluate_cls_best(fold, info_split_csv, cls_img_dir, ellipses_csv, model_path,
+                      img_size, batch_size=16, num_workers=4, device=None, seed=42):
+    """Mirror of classify_frames' val metrics for the best cls checkpoint."""
+    device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    val_df = load_info_fold(info_split_csv, fold, "val")
+    val_ds = SwapClsDataset(val_df, cls_img_dir, ellipses_csv, cls_val_transforms(img_size),
+                            swap=False, seed=seed)
+    val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
+                            num_workers=num_workers)
+    model = build_cls_model().to(device)
+    model.load_state_dict(torch.load(model_path, map_location=device))
+    model.eval()
+    y_true, y_probs = [], []
+    with torch.no_grad():
+        for imgs, lbls in val_loader:
+            out = model(imgs.to(device))
+            y_probs.extend(torch.sigmoid(out).cpu().numpy())
+            y_true.extend(lbls.numpy())
+    y_true, y_probs = np.array(y_true), np.array(y_probs)
+    y_pred = (y_probs > 0.5).astype(float)
+    p_curve, r_curve, _ = precision_recall_curve(y_true, y_probs)
+    return {"val_pr_auc": float(auc(r_curve, p_curve)),
+            "val_roc_auc": float(roc_auc_score(y_true, y_probs)) if len(np.unique(y_true)) > 1 else 0.5,
+            "val_acc": float(accuracy_score(y_true, y_pred)),
+            "val_f1": float(f1_score(y_true, y_pred, zero_division=0))}
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--stage", choices=["seg", "cls", "both"], default="both")
     ap.add_argument("--folds", type=int, nargs="+", default=[0],
                     help="fold indices to run, e.g. --folds 0 1 2 3 4 for all 5 folds")
     ap.add_argument("--epochs", type=int, default=40)
@@ -233,42 +385,79 @@ def main(argv=None):
     ap.add_argument("--k", type=int, default=4, help="number of lens-size clusters for the swap groups")
     ap.add_argument("--modes", nargs="+", choices=list(MODES), default=list(MODES),
                     help="which runs to execute, e.g. --modes normal (to re-run only the baselines)")
-    ap.add_argument("--img_size", type=int, default=IMG_SIZE)
+    ap.add_argument("--img_sizes", type=int, nargs="+", default=list(DEFAULT_IMG_SIZES),
+                    help="input resolutions to train, e.g. --img_sizes 256 128")
     ap.add_argument("--ann_csv", type=str, default="cropping/annotations_cropping_2025.csv")
     ap.add_argument("--splits_csv", type=str, default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
     ap.add_argument("--img_dir", type=str, default="cropping/frames_to_annotate_larger")
+    ap.add_argument("--info_split_csv", type=str,
+                    default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv")
+    ap.add_argument("--cls_img_dir", type=str,
+                    default="data/informative_frames/frames_raw_extract")
+    ap.add_argument("--ellipses_csv", type=str, default=str(RESULTS_DIR / "lens_ellipses.csv"),
+                    help="lens ellipses for the cls frames, from predict_ellipses.py")
+    ap.add_argument("--cls_epochs", type=int, default=10)
+    ap.add_argument("--cls_batch_size", type=int, default=16)
     ap.add_argument("--out_dir", type=str, default=str(RESULTS_DIR))
     args = ap.parse_args(argv)
 
+    stages = ["seg", "cls"] if args.stage == "both" else [args.stage]
     out_root = Path(args.out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     rows = []
     for fold in args.folds:
         for mode in args.modes:
-            for tag, arch in ARCHS.items():
-                cfg_name = f"{tag}_b0_{args.img_size}"
-                run_dir = out_root / mode / cfg_name / f"fold_{fold}"
-                res = train_one(arch, fold, args.ann_csv, args.splits_csv,
-                                args.img_dir, run_dir, swap=(mode == "special"),
-                                epochs=args.epochs, batch_size=args.batch_size, lr=args.lr,
-                                patience=args.patience, amp=args.amp,
-                                num_workers=args.num_workers, img_size=args.img_size,
-                                seed=args.seed)
-                metrics = evaluate_best(arch, fold, args.ann_csv, args.splits_csv,
-                                        args.img_dir, res["model"], batch_size=args.batch_size,
-                                        num_workers=args.num_workers, img_size=args.img_size)
-                rows.append({"model": cfg_name, "mode": mode, "fold": fold,
-                             "best_epoch": res["best_epoch"] + 1, "epochs_run": res["epochs_run"],
-                             "checkpoint": res["model"], **metrics})
-                print(f"fold {fold} {cfg_name} / {mode}: best epoch {res['best_epoch'] + 1} "
-                      f"IoU {metrics['val_iou']:.4f} Dice {metrics['val_dice']:.4f} "
-                      f"Acc {metrics['val_acc']:.4f}")
+            for img_size in args.img_sizes:
+                if "seg" in stages:
+                    for tag, arch in SEG_ARCHS.items():
+                        cfg_name = f"{tag}_b0_{img_size}"
+                        run_dir = out_root / "seg" / mode / cfg_name / f"fold_{fold}"
+                        res = train_one(arch, fold, args.ann_csv, args.splits_csv,
+                                        args.img_dir, run_dir, swap=(mode == "special"),
+                                        epochs=args.epochs, batch_size=args.batch_size,
+                                        lr=args.lr, patience=args.patience, amp=args.amp,
+                                        num_workers=args.num_workers, img_size=img_size,
+                                        seed=args.seed)
+                        metrics = evaluate_best(arch, fold, args.ann_csv, args.splits_csv,
+                                                args.img_dir, res["model"],
+                                                batch_size=args.batch_size,
+                                                num_workers=args.num_workers, img_size=img_size)
+                        rows.append({"stage": "seg", "model": cfg_name, "mode": mode,
+                                     "fold": fold, "best_epoch": res["best_epoch"] + 1,
+                                     "epochs_run": res["epochs_run"],
+                                     "checkpoint": res["model"], **metrics})
+                        print(f"fold {fold} seg {cfg_name} / {mode}: best epoch "
+                              f"{res['best_epoch'] + 1} IoU {metrics['val_iou']:.4f} "
+                              f"Dice {metrics['val_dice']:.4f} Acc {metrics['val_acc']:.4f}")
+                if "cls" in stages:
+                    cfg_name = f"cls_b0_{img_size}"
+                    run_dir = out_root / "cls" / mode / cfg_name / f"fold_{fold}"
+                    res = train_cls_one(fold, args.info_split_csv, args.cls_img_dir,
+                                        args.ellipses_csv, run_dir,
+                                        swap=(mode == "special"), img_size=img_size,
+                                        epochs=args.cls_epochs,
+                                        batch_size=args.cls_batch_size, lr=args.lr,
+                                        patience=args.patience,
+                                        num_workers=args.num_workers, seed=args.seed)
+                    metrics = evaluate_cls_best(fold, args.info_split_csv, args.cls_img_dir,
+                                                args.ellipses_csv, res["model"], img_size,
+                                                batch_size=args.cls_batch_size,
+                                                num_workers=args.num_workers, seed=args.seed)
+                    rows.append({"stage": "cls", "model": cfg_name, "mode": mode,
+                                 "fold": fold, "best_epoch": res["best_epoch"] + 1,
+                                 "epochs_run": res["epochs_run"],
+                                 "checkpoint": res["model"], **metrics})
+                    print(f"fold {fold} cls {cfg_name} / {mode}: best epoch "
+                          f"{res['best_epoch'] + 1} PR-AUC {metrics['val_pr_auc']:.4f} "
+                          f"ROC-AUC {metrics['val_roc_auc']:.4f}")
 
     csv_path = out_root / "metrics_best_checkpoints.csv"
-    if csv_path.exists():  # merge: replace rows of re-run (model, mode, fold) combos
+    if csv_path.exists():  # merge: replace rows of re-run (stage, model, mode, fold) combos
         old = pd.read_csv(csv_path)
-        keys = [(r["model"], r["mode"], r["fold"]) for r in rows]
-        old = old[~old.apply(lambda r: (r["model"], r["mode"], r["fold"]) in keys,
+        if "stage" not in old.columns:
+            old["stage"] = "seg"
+        keys = [(r["stage"], r["model"], r["mode"], r["fold"]) for r in rows]
+        old = old[~old.apply(lambda r: (r["stage"], r["model"], r["mode"], r["fold"]) in keys,
                              axis=1)]
         rows = pd.concat([old, pd.DataFrame(rows)], ignore_index=True).to_dict("records")
     pd.DataFrame(rows).to_csv(csv_path, index=False)

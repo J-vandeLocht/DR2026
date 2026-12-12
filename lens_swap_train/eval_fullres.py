@@ -157,9 +157,13 @@ def main(argv=None):
 
     out_dir = Path(args.out_dir)
     runs = pd.read_csv(args.csv)
+    if "stage" in runs.columns:  # skip cls rows
+        runs = runs[runs["stage"] == "seg"]
     rows = []
     for _, run in runs.iterrows():
         m = re.match(r"(unet|unetpp)_b0_(\d+)$", run["model"])
+        if not m:
+            continue
         arch, img_size = m.group(1), int(m.group(2))
         per_image = evaluate_run(arch, img_size, int(run["fold"]), args.ann_csv,
                                  args.splits_csv, args.img_dir, run["checkpoint"],
