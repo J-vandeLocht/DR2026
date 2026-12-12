@@ -129,15 +129,20 @@ def main(argv=None):
     ap.add_argument("--ellipses_csv", default=str(RESULTS_DIR / "lens_ellipses.csv"))
     args = ap.parse_args(argv)
 
-    tag, img_size, fold = parse_run(args.checkpoint)
+    ckpt = Path(args.checkpoint)
+    if not ckpt.exists():
+        raise SystemExit(f"checkpoint not found: {ckpt}\nexpected layout: "
+                         f"lens_swap_train/results/<stage>/<mode>/<config>/fold_<f>/"
+                         f"<stage>_fold_<f>.pth  (stage = seg|cls)")
+    tag, img_size, fold = parse_run(ckpt)
     arch = args.arch or tag
     img_size = args.img_size or img_size
     fold = args.fold if args.fold is not None else fold
     out = Path(args.out) if args.out else Path(args.checkpoint).with_suffix(".onnx")
-    export_onnx(args.checkpoint, out, args.stage, arch, img_size)
+    export_onnx(ckpt, out, args.stage, arch, img_size)
     print(f"wrote {out} (stage={args.stage}, arch={arch}, input [1,3,{img_size},{img_size}])")
     if args.parity:
-        res = parity_onnx(args.checkpoint, out, args.stage, arch, img_size, fold,
+        res = parity_onnx(ckpt, out, args.stage, arch, img_size, fold,
                           args.ann_csv, args.splits_csv, args.img_dir, n=args.parity,
                           info_split_csv=args.info_split_csv, cls_img_dir=args.cls_img_dir,
                           ellipses_csv=args.ellipses_csv)

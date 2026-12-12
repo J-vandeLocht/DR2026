@@ -96,6 +96,12 @@ def main(argv=None):
     src = args.model_dir or args.checkpoint
     if not src:
         raise SystemExit("pass --model_dir (per-fold, preferred) or --checkpoint (single fold)")
+    if args.model_dir and not Path(args.model_dir).exists():
+        raise SystemExit(f"model_dir not found: {args.model_dir}\nexpected layout: "
+                         f"lens_swap_train/results/seg/<mode>/<config>/fold_<f>/seg_fold_<f>.pth")
+    if args.checkpoint and not Path(args.checkpoint).exists():
+        raise SystemExit(f"checkpoint not found: {args.checkpoint}\nexpected layout: "
+                         f"lens_swap_train/results/seg/<mode>/<config>/fold_<f>/seg_fold_<f>.pth")
     m = re.search(r"(unet|unetpp)_b0_(\d+)", str(src))
     arch = args.arch or m.group(1)
     img_size = args.img_size or int(m.group(2))
