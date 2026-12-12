@@ -4,7 +4,7 @@ Separate file, separate output folder from the seg sweep (monai_preproc/sweep.py
 this never touches the seg sweep_results.csv / overview.png and never (re-)trains the
 seg model. The seg model used for the cls stage is fixed by --seg_config (default
 unet_b1_768, the best config of the first grid search saved under
-results/monai_sweep_full5/models/<seg_config>/seg/ -- hard-code your choice in
+monai_preproc/results/monai_sweep_full5/models/<seg_config>/seg/ -- hard-code your choice in
 DEFAULT_SEG_CONFIG); its checkpoints were already used by monai_preproc/crop_inf to
 crop the raw informative frames (largest-CC + ellipse-fit mask, each frame by its own
 val-fold model) into the crops folder, which this sweep reads (default
@@ -21,7 +21,7 @@ folds) to <out_dir>/sweep_results.csv. At the end: <out_dir>/pareto.csv and
     python -u -m monai_preproc.crop_inf --seg_config unet_b1_768        # one-time crop step
     python -u -m monai_preproc.sweep_cls --seg_config unet_b1_768 [--folds 0 1]
     python -u -m monai_preproc.sweep_cls --cls_only cls_b4_512,cls_b1_384 --epochs 15
-    python -u -m monai_preproc.sweep_cls --plot_only results/monai_sweep_cls/sweep_results.csv
+    python -u -m monai_preproc.sweep_cls --plot_only monai_preproc/results/monai_sweep_cls/sweep_results.csv
 
 Performance metric: mean PR-AUC over the val folds.
 Cost metric: latency_ms per frame at the config's cls_img_size (falls back to params
@@ -40,7 +40,7 @@ from .sweep import pareto_per_stage, plot_sweep_overview
 from .train import train_cls
 
 DEFAULT_SEG_CONFIG = "unet_b1_768"
-DEFAULT_OUT_DIR = "results/monai_sweep_cls"
+DEFAULT_OUT_DIR = "monai_preproc/results/monai_sweep_cls"
 
 
 def run_cls_sweep(cls_grid, out_dir, folds, seg_config=DEFAULT_SEG_CONFIG, crops_dir=None,
@@ -55,7 +55,7 @@ def run_cls_sweep(cls_grid, out_dir, folds, seg_config=DEFAULT_SEG_CONFIG, crops
     if not crops_dir.exists() or not any(crops_dir.rglob("*.png")):
         raise RuntimeError(f"no crops in {crops_dir} -- run first: "
                            f"python -u -m monai_preproc.crop_inf --seg_config {seg_config} "
-                           f"(uses the seg checkpoints of results/monai_sweep_full5, never retrains them)")
+                           f"(uses the seg checkpoints of monai_preproc/results/monai_sweep_full5, never retrains them)")
     results_path = out_dir / "sweep_results.csv"
     rows = []
     for name, cfg in cls_grid.items():
@@ -109,7 +109,7 @@ def main(argv=None):
                         help="Separate output folder for the cls sweep (never the seg sweep's).")
     parser.add_argument("--seg_config", type=str, default=DEFAULT_SEG_CONFIG,
                         help="Seg model whose crops this cls sweep reads (default unet_b1_768, "
-                             "the best of the first grid search in results/monai_sweep_full5).")
+                             "the best of the first grid search in monai_preproc/results/monai_sweep_full5).")
     parser.add_argument("--crops_dir", type=str, default=None,
                         help="Crops folder written by monai_preproc.crop_inf "
                              "(default: <out_dir>/crops/<seg_config>).")

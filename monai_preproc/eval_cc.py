@@ -13,8 +13,8 @@ config: mean over folds of micro IoU for all three variants, deltas, per-fold
 columns, plus the cost columns from the sweep CSV) and a bar plot
 <sweep_dir>/overview_postproc.png with three overlaid bars per config.
 
-    python -u -m monai_preproc.eval_cc --sweep_csv results/monai_sweep_full5/sweep_results.csv
-    # or via SLURM:  SWEEP_CSV=results/monai_sweep_full5/sweep_results.csv sbatch scripts/monai_eval_cc.sh
+    python -u -m monai_preproc.eval_cc --sweep_csv monai_preproc/results/monai_sweep_full5/sweep_results.csv
+    # or via SLURM:  SWEEP_CSV=monai_preproc/results/monai_sweep_full5/sweep_results.csv sbatch scripts/monai_eval_cc.sh
 """
 
 import argparse
@@ -140,7 +140,7 @@ def plot_postproc_bars(df, out_path):
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--sweep_csv", type=str, default="results/monai_sweep_full5/sweep_results.csv")
+    parser.add_argument("--sweep_csv", type=str, default="monai_preproc/results/monai_sweep_full5/sweep_results.csv")
     parser.add_argument("--models_root", type=str, default=None,
                         help="default: <sweep_csv dir>/models")
     parser.add_argument("--out_csv", type=str, default=None, help="default: <sweep_csv dir>/sweep_results_postproc.csv")

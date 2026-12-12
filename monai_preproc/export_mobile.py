@@ -23,13 +23,13 @@ in OpenCV on the device. CPU-only by default: no GPU needed for the export.
 
     # seg fold-0 checkpoint of the full 5-fold sweep:
     python -u -m monai_preproc.export_mobile --stage seg \
-        --checkpoint results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth \
+        --checkpoint monai_preproc/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth \
         --fold 0 --parity 8
     # if that segfaults during tracing: --no-optimize, or --device cuda, or --backend onnx
 
     # cls fold-0 checkpoint of the cls sweep:
     python -u -m monai_preproc.export_mobile --stage cls \
-        --checkpoint results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth \
+        --checkpoint monai_preproc/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth \
         --fold 0 --parity 8
 
 Run from the repo root in the job_new env. Copy the resulting model file into the
@@ -289,7 +289,7 @@ def main(argv=None):
     p.add_argument("--splits_csv", default="cropping/split_cropping_5fold_paxos2025_from_q5v3.csv")
     p.add_argument("--img_dir", default="cropping/frames_to_annotate_larger")
     # cls parity data:
-    p.add_argument("--crops_dir", default="results/monai_sweep_cls/crops/unet_b1_768",
+    p.add_argument("--crops_dir", default="monai_preproc/results/monai_sweep_cls/crops/unet_b1_768",
                    help="[stage cls] crops folder made by monai_preproc.crop_inf")
     p.add_argument("--info_split_csv",
                    default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv")

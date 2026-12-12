@@ -8,13 +8,13 @@
 
 # Cost/performance grid search over the informative-frame CLASSIFIER (cls) configs.
 # Separate from the seg sweep: own output folder ($OUT_DIR, default
-# results/monai_sweep_cls) with its own sweep_results.csv + pareto.csv + overview.png
+# monai_preproc/results/monai_sweep_cls) with its own sweep_results.csv + pareto.csv + overview.png
 # (PR-AUC vs latency per frame) -- the seg sweep outputs are never touched, and the
 # seg model is NEVER retrained here.
 #
 # Step 1 (one-time, crops the raw informative frames with the chosen seg model, kept
 # in $OUT_DIR/crops/$SEG_CONFIG/; uses the seg checkpoints saved by the first grid
-# search under results/monai_sweep_full5/models/$SEG_CONFIG/seg/):
+# search under monai_preproc/results/monai_sweep_full5/models/$SEG_CONFIG/seg/):
 #   python -u -m monai_preproc.crop_inf --seg_config "$SEG_CONFIG"
 #   (or: SEG_CONFIG=unet_b1_768 sbatch scripts/monai_crop_inf.sh)
 #
@@ -26,7 +26,7 @@
 #   NO_TRAIN=1 sbatch scripts/monai_sweep_cls.sh               # re-evaluate existing cls checkpoints only
 #   PATIENCE=0 sbatch scripts/monai_sweep_cls.sh               # disable early stopping (default: 3)
 # Re-render pareto.csv + overview.png from an existing CSV without training:
-#   python -u -m monai_preproc.sweep_cls --plot_only results/monai_sweep_cls/sweep_results.csv
+#   python -u -m monai_preproc.sweep_cls --plot_only monai_preproc/results/monai_sweep_cls/sweep_results.csv
 
 set -e
 source ~/.bashrc
@@ -34,7 +34,7 @@ conda activate job_new
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
-OUT_DIR=${OUT_DIR:-results/monai_sweep_cls}
+OUT_DIR=${OUT_DIR:-monai_preproc/results/monai_sweep_cls}
 SEG_CONFIG=${SEG_CONFIG:-unet_b1_768}     # the best seg config of the first grid search (monai_sweep_full5)
 FOLDS=${FOLDS:-"0 1"}                     # quick first pass; use FOLDS="0 1 2 3 4" for the final full run
 CLS_PRESET=${CLS_PRESET:-cls}

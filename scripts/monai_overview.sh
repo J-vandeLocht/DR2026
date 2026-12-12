@@ -11,7 +11,7 @@
 # (perf vs total runtime, Pareto front on the CC series).
 #
 # Usage: sbatch scripts/monai_overview.sh
-#        SWEEP_DIR=results/monai_sweep sbatch scripts/monai_overview.sh
+#        SWEEP_DIR=monai_preproc/results/monai_sweep sbatch scripts/monai_overview.sh
 
 set -e
 source ~/.bashrc
@@ -19,7 +19,7 @@ conda activate job_new
 cd "${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
 
-SWEEP_DIR=${SWEEP_DIR:-results/monai_sweep_full5}
+SWEEP_DIR=${SWEEP_DIR:-monai_preproc/results/monai_sweep_full5}
 
 CMD=(python -u -m monai_preproc.overview --sweep_dir "$SWEEP_DIR")
 echo "Running: ${CMD[*]}"

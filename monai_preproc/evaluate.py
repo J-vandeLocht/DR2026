@@ -12,8 +12,8 @@ segmentation_eval.png -- the same files as cropping/eval/, so the two pipelines
 are directly comparable.
 
     python -u -m monai_preproc.evaluate --config flexunet_b4_768 \
-        --models_dir results/monai_sweep/models/flexunet_b4_768/seg \
-        --out_dir results/monai_sweep/eval/flexunet_b4_768/seg
+        --models_dir monai_preproc/results/monai_sweep/models/flexunet_b4_768/seg \
+        --out_dir monai_preproc/results/monai_sweep/eval/flexunet_b4_768/seg
 """
 
 import argparse
@@ -242,7 +242,7 @@ def main(argv=None):
     parser.add_argument("--info_split_csv", type=str,
                         default="informative_frames/split_info_5fold_paxos2025_from_q5v3.csv",
                         help="(cls stage) informative-frame split CSV.")
-    parser.add_argument("--crops_dir", type=str, default="results/monai_sweep/crops",
+    parser.add_argument("--crops_dir", type=str, default="monai_preproc/results/monai_sweep/crops",
                         help="(cls stage) crops dir written by monai_preproc.crop_inf.")
     args = parser.parse_args(argv)
 
