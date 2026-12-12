@@ -86,7 +86,7 @@ def evaluate_run(arch, img_size, fold, ann_csv, splits_csv, img_dir, model_path,
     val_df = load_fold(ann_csv, splits_csv, fold)[1]
     ds = FullResValDataset(val_df, img_dir, img_size)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=False, num_workers=num_workers)
-    model = build_model(arch).to(device)
+    model = build_model(arch, encoder_weights=None).to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
     per_image = {v: [] for v in VARIANTS}

@@ -200,7 +200,7 @@ def evaluate_best(arch, fold, ann_csv, splits_csv, img_dir, model_path, batch_si
                                swap=False)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
                             num_workers=num_workers)
-    model = build_model(arch).to(device)
+    model = build_model(arch, encoder_weights=None).to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
     per_image = []
@@ -226,10 +226,11 @@ def evaluate_best(arch, fold, ann_csv, splits_csv, img_dir, model_path, batch_si
             "val_dice_macro": macro["dice"], "val_acc_macro": macro["acc"]}
 
 
-def build_cls_model():
+def build_cls_model(pretrained=True):
     """EfficientNet-B0 with a 1-logit head, as in monai_preproc.models.build_cls_model
     (informative_frames.classify_frames.py uses B4; B0 is enough here)."""
-    model = tv_models.efficientnet_b0(weights=tv_models.EfficientNet_B0_Weights.DEFAULT)
+    model = tv_models.efficientnet_b0(
+        weights=tv_models.EfficientNet_B0_Weights.DEFAULT if pretrained else None)
     model.classifier[1] = torch.nn.Linear(model.classifier[1].in_features, 1)
     return model
 
@@ -265,7 +266,8 @@ def train_cls_one(fold, info_split_csv, cls_img_dir, ellipses_csv, out_dir, swap
     log(f"fold={fold} cls mode={'special' if swap else 'normal'}: {len(train_ds)} train / "
         f"{len(val_ds)} val crops (img_size={img_size}, efficientnet-b0)")
 
-    train_labels = train_df["label"].to_numpy()
+    # weights from the dataset AFTER dropping rows without a predicted ellipse
+    train_labels = train_ds.df["label"].to_numpy()
     counts = np.array([len(np.where(train_labels == t)[0]) for t in np.unique(train_labels)])
     weights = torch.from_numpy(np.array([1.0 / counts[t] for t in train_labels]))
     sampler = WeightedRandomSampler(weights.type("torch.DoubleTensor"), len(weights))
@@ -350,7 +352,7 @@ def evaluate_cls_best(fold, info_split_csv, cls_img_dir, ellipses_csv, model_pat
                             swap=False, seed=seed)
     val_loader = DataLoader(val_ds, batch_size=batch_size, shuffle=False,
                             num_workers=num_workers)
-    model = build_cls_model().to(device)
+    model = build_cls_model(pretrained=False).to(device)
     model.load_state_dict(torch.load(model_path, map_location=device))
     model.eval()
     y_true, y_probs = [], []

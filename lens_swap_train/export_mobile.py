@@ -47,7 +47,7 @@ def parse_run(checkpoint):
 
 
 def _build(stage, arch):
-    return build_model(arch) if stage == "seg" else build_cls_model()
+    return build_model(arch, encoder_weights=None) if stage == "seg" else build_cls_model(pretrained=False)
 
 
 def export_onnx(checkpoint, out_path, stage, arch, img_size, device="cpu"):
@@ -103,9 +103,9 @@ def parity_onnx(checkpoint, onnx_path, stage, arch, img_size, fold, ann_csv, spl
                 "mean_iou_eager": float(np.mean(score["eager"])),
                 "mean_iou_onnx": float(np.mean(score["onnx"]))}
     y = np.array(y_true)
-    return {"max_logit_diff": max_diff,
-            "roc_auc_eager": float(roc_auc_score(y, score["eager"])),
-            "roc_auc_onnx": float(roc_auc_score(y, score["onnx"]))}
+    roc = float(roc_auc_score(y, score["eager"])) if len(np.unique(y)) > 1 else 0.5
+    roc_o = float(roc_auc_score(y, score["onnx"])) if len(np.unique(y)) > 1 else 0.5
+    return {"max_logit_diff": max_diff, "roc_auc_eager": roc, "roc_auc_onnx": roc_o}
 
 
 def main(argv=None):
