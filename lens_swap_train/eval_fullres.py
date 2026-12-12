@@ -168,8 +168,16 @@ def main(argv=None):
         if not m:
             continue
         arch, img_size = m.group(1), int(m.group(2))
+        ckpt = Path(str(run["checkpoint"]))
+        if not ckpt.exists():  # old pre-reorg layout results/<mode>/... -> results/<stage>/<mode>/...
+            stage = str(run.get("stage", "seg"))
+            alt = Path(str(ckpt).replace("results/", f"results/{stage}/", 1))
+            if alt.exists():
+                ckpt = alt
+            else:
+                raise SystemExit(f"checkpoint not found: {ckpt} (also tried {alt})")
         per_image = evaluate_run(arch, img_size, int(run["fold"]), args.ann_csv,
-                                 args.splits_csv, args.img_dir, run["checkpoint"],
+                                 args.splits_csv, args.img_dir, ckpt,
                                  batch_size=args.batch_size, num_workers=args.num_workers)
         summ = summarize(per_image)
         for variant in VARIANTS:
