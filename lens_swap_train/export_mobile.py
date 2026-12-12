@@ -77,6 +77,7 @@ def parity_onnx(checkpoint, onnx_path, stage, arch, img_size, fold, ann_csv, spl
     model = _build(stage, arch).to(device).eval()
     model.load_state_dict(torch.load(checkpoint, map_location=device))
     sess = ort.InferenceSession(str(onnx_path), providers=["CPUExecutionProvider"])
+    in_name = sess.get_inputs()[0].name
     max_diff, score = 0.0, {"eager": [], "onnx": []}
     y_true = []
     with torch.no_grad():
@@ -90,7 +91,7 @@ def parity_onnx(checkpoint, onnx_path, stage, arch, img_size, fold, ann_csv, spl
                 img, lbl = batch
                 y_true.append(float(lbl))
             logits_e = model(img.to(device))
-            logits_o = torch.from_numpy(sess.run(None, {"image": img.numpy()})[0])
+            logits_o = torch.from_numpy(sess.run(None, {in_name: img.numpy()})[0])
             max_diff = max(max_diff, (logits_e - logits_o).abs().max().item())
             for key, lg in (("eager", logits_e), ("onnx", logits_o)):
                 if stage == "seg":
