@@ -27,6 +27,13 @@ best checkpoint.
 python -u -m lens_swap_train.train --folds 0          # all 2 archs x 2 modes, 40 epochs
 python -u -m lens_swap_train.train --folds 0 1 2 3 4  # all 5 folds
 python -u -m lens_swap_train.train --folds 0 --epochs 5 # smoke run
+
+After the runs: aggregate the metrics CSV (20 rows = 4 configs x 5 folds) into a bar
+chart over the folds + a mean+/-std summary:
+
+```bash
+python -u -m lens_swap_train.aggregate            # -> results/metrics_barplot_val_iou.png + metrics_summary.csv
+```
 # cluster (A40devel, 1h):
 FOLD="0 1 2 3 4" EPOCHS=25 PATIENCE=0 BATCH_SIZE=32 K=10 IMG_SIZE=256 sbatch scripts/lens_swap_train.sh   # add IMG_SIZE=128 to go smaller
 ```
