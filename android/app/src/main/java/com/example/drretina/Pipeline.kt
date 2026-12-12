@@ -36,11 +36,11 @@ fun <T> timed(label: String, timings: MutableList<Pair<String, Long>>, block: ()
 /**
  * Shared on-device pipeline (fold-0 checkpoints, ONNX Runtime + OpenCV):
  *
- *   seg: pad-to-square -> resize segSize -> ImageNet normalize -> unet_b1_768 .onnx
+ *   seg: pad-to-square -> resize segSize -> ImageNet normalize -> seg_fold_0.onnx (size read from the model)
  *        -> sigmoid prob mask at frame resolution; postproc = thr 0.5 -> largest CC ->
  *        fitEllipse ("lens" mask) -> square crop (crop_inf.py / eval_cc.py parity)
  *   cls: crop -> resize clsSize -> CLAHE (LAB-L, clip 2.0, tile 8x8, black stays black)
- *        -> ImageNet normalize -> cls_b0_256 .onnx -> sigmoid(logit) = informative prob
+ *        -> ImageNet normalize -> cls_fold_0.onnx -> sigmoid(logit) = informative prob
  *
  * Models are loaded from assets; the int8 variant (*_int8.onnx) is preferred if present.
  */
@@ -52,9 +52,9 @@ class Pipeline(private val context: Context) {
         private set
     lateinit var clsSession: OrtSession
         private set
-    var segSize = 768
+    var segSize = 128  // overwritten by inputSizeOf(segSession) at load
         private set
-    var clsSize = 256
+    var clsSize = 128  // overwritten by inputSizeOf(clsSession) at load
         private set
 
     fun loadModels() {

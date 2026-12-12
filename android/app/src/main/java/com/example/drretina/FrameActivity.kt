@@ -15,8 +15,8 @@ import androidx.core.content.ContextCompat
 import org.opencv.core.Core
 
 /**
- * Single-frame page: pick a photo -> seg (unet_b1_768) -> largest-CC + ellipse lens
- * mask -> square lens crop -> cls (cls_b0_256 + CLAHE) -> informative probability.
+ * Single-frame page: pick a photo -> seg (seg_fold_0.onnx) -> largest-CC + ellipse lens
+ * mask -> square lens crop -> cls (cls_fold_0.onnx + CLAHE) -> informative probability.
  * All model/image code lives in [Pipeline]; this class only wires UI + timings.
  */
 class FrameActivity : AppCompatActivity() {
