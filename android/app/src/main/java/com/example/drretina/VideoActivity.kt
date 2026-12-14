@@ -139,9 +139,9 @@ class VideoActivity : AppCompatActivity() {
         Thread {
             val wall0 = System.nanoTime()
             fun elapsedS() = (System.nanoTime() - wall0) / 1_000_000_000
-            val logFile = AppLog.start(this, "video")
+            val logPath = AppLog.start(this, "video")
             AppLog.log("uri=$uri")
-            runOnUiThread { txtTimings.text = getString(R.string.log_writing, logFile.absolutePath) }
+            runOnUiThread { txtTimings.text = getString(R.string.log_writing, logPath) }
             try {
                 // Metadata only (duration/fps) -- cheap, decodes nothing.
                 val meta = MediaMetadataRetriever()
@@ -304,7 +304,7 @@ class VideoActivity : AppCompatActivity() {
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
                     "\nprocessing total:  $wallMs ms" +
-                    "\nlog: ${logFile.absolutePath}"
+                    "\nlog: $logPath"
                 AppLog.log("summary: " + summary.replace("\n", " | "))
                 val result = VideoResult(origDisp, probDisp.map { it!! }, lensCrops, infoIdx, fps, step, summary)
                 lastResult = result

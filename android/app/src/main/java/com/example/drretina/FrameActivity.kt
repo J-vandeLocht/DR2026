@@ -78,7 +78,7 @@ class FrameActivity : AppCompatActivity() {
         Thread {
             val timings = mutableListOf<Pair<String, Long>>()
             val wall0 = System.nanoTime()
-            val logFile = AppLog.start(this, "frame")
+            val logPath = AppLog.start(this, "frame")
             AppLog.log("uri=$uri")
             try {
                 val bitmap = timed("decode image", timings) {
@@ -133,7 +133,7 @@ class FrameActivity : AppCompatActivity() {
                     )
                     txtTimings.text = timings.joinToString("\n") { "${it.first}:  ${it.second} ms" } +
                         "\ntotal:  $wallMs ms" +
-                        "\nlog: ${logFile.absolutePath}"
+                        "\nlog: $logPath"
                 }
                 AppLog.log("done in ${wallMs} ms, cls=$clsProb, timings=" +
                     timings.joinToString(", ") { "${it.first}=${it.second}ms" })
