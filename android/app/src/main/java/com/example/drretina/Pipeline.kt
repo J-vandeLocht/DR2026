@@ -69,6 +69,12 @@ class Pipeline(private val context: Context) {
         clsSize = inputSizeOf(clsSession)
     }
 
+    /** Force both model input sizes (the exported models are size-agnostic). */
+    fun forceInputSize(size: Int) {
+        segSize = size
+        clsSize = size
+    }
+
     fun loadedModelNames(): String =
         "${modelAsset("seg_fold_0.onnx")} (${segSize}px) · ${modelAsset("cls_fold_0.onnx")} (${clsSize}px)"
 

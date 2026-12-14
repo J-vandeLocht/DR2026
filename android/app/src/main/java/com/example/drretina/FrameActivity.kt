@@ -53,6 +53,7 @@ class FrameActivity : AppCompatActivity() {
         try {
             pipeline = Pipeline(this)
             pipeline.loadModels()
+            pipeline.forceInputSize(128) // models are size-agnostic; always run at 128x128
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
         } catch (e: Exception) {
