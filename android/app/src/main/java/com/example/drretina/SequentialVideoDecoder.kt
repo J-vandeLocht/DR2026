@@ -2,14 +2,17 @@ package com.example.drretina
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.PixelFormat
 import android.media.Image
-import android.media.ImageReader
+import android.media.ImageFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.net.Uri
-import java.nio.ByteBuffer
+import org.opencv.android.Utils
+import org.opencv.core.CvType
+import org.opencv.core.Mat
+import org.opencv.core.Size
+import org.opencv.imgproc.Imgproc
 
 /**
  * Sequential .mp4 frame decoder: the canonical alternative to
@@ -19,15 +22,16 @@ import java.nio.ByteBuffer
  * keyframe and decodes forward to the requested timestamp (~300 ms per call on a phone
  * for 1080p30 with a 1 s GOP). Decoding the video once, strictly in presentation
  * order, with MediaExtractor + MediaCodec (hardware decoder) decodes each frame
- * exactly once, at single-digit ms per frame.
+ * exactly once, at single-digit ms per frame. This is the standard loop of AOSP's
+ * ExtractMpegFramesTest (bigflake), GFXBench's VideoFrameExtractor and Telegram's
+ * Mp4FrameExtractor.
  *
- * This is the standard pattern used by AOSP's ExtractMpegFramesTest (bigflake),
- * GFXBench's VideoFrameExtractor, Google AI Edge litert-samples and video libraries
- * such as light-compressor's FrameGrabber.
- *
- * Frames are delivered as ARGB_8888 Bitmaps scaled to (outWidth x outHeight) by the
- * decoder itself (the ImageReader surface size), together with the frame's
- * presentation timestamp in microseconds and its 0-based decode index.
+ * Output is BUFFER MODE (no Surface) + getOutputImage(): frames arrive as YUV_420_888
+ * Image buffers with info.size > 0, converted to ARGB_8888 Bitmaps scaled to
+ * (outWidth x outHeight) via OpenCV. Buffer mode is used deliberately instead of a
+ * Surface/ImageReader: on some devices (e.g. Samsung HEVC decoders) rendering into an
+ * RGBA_8888 ImageReader surface crashes natively, while buffer-mode output is plain
+ * memory and vendor-robust.
  */
 class SequentialVideoDecoder(
     private val context: Context,
@@ -48,7 +52,6 @@ class SequentialVideoDecoder(
 
     companion object {
         private const val TIMEOUT_US = 10_000L
-        private const val MAX_IMAGES = 3
 
         /** Metadata only (video track format); cheap, decodes nothing. */
         fun probe(context: Context, uri: Uri): VideoInfo {
@@ -90,7 +93,6 @@ class SequentialVideoDecoder(
         onFrame: (frame: Bitmap, ptsUs: Long, index: Long) -> Unit,
     ): DecodeResult {
         val extractor = MediaExtractor()
-        val reader = ImageReader.newInstance(outWidth, outHeight, PixelFormat.RGBA_8888, MAX_IMAGES)
         var decoder: MediaCodec? = null
         var frames = 0L
         var decodeNs = 0L
@@ -106,8 +108,11 @@ class SequentialVideoDecoder(
             // the decoder must be configured with it (bigflake / GFXBench pattern).
             val dec = MediaCodec.createDecoderByType(mime)
             decoder = dec
-            dec.configure(format, reader.surface, null, 0)
+            // null surface -> buffer mode; frames come out via getOutputImage().
+            dec.configure(format, null, null, 0)
             dec.start()
+            AppLog.log("decoder started: $mime ${format.getInteger(MediaFormat.KEY_WIDTH)}x" +
+                "${format.getInteger(MediaFormat.KEY_HEIGHT)}, buffer-mode output")
 
             val info = MediaCodec.BufferInfo()
             var inputDone = false
@@ -131,32 +136,24 @@ class SequentialVideoDecoder(
                 }
                 val outIdx = dec.dequeueOutputBuffer(info, TIMEOUT_US)
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    // the ImageReader surface fixes the output size; nothing to do
+                    AppLog.log("decoder output format changed: ${dec.outputFormat}")
                 } else if (outIdx >= 0) {
-                    // Surface output: info.size is 0 for every frame -- the picture goes
-                    // to the ImageReader surface via releaseOutputBuffer(render=true), so
-                    // do NOT gate on info.size here (that silently drops every frame).
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    dec.releaseOutputBuffer(outIdx, !eos)
-                    // the rendered frame reaches the ImageReader asynchronously;
-                    // give it a short bounded chance before giving up on it
-                    var image = reader.acquireNextImage()
-                    var waitedMs = 0
-                    while (image == null && waitedMs < 50) {
-                        Thread.sleep(2)
-                        waitedMs += 2
-                        image = reader.acquireNextImage()
-                    }
-                    if (image != null) {
-                        try {
-                            onFrame(imageToBitmap(image), info.presentationTimeUs, frames)
-                        } finally {
-                            image.close()
+                    // buffer mode: real frames have info.size > 0 (unlike surface mode)
+                    if (info.size > 0) {
+                        val image = dec.getOutputImage(outIdx)
+                        if (image != null) {
+                            try {
+                                onFrame(yuvImageToBitmap(image, outWidth, outHeight), info.presentationTimeUs, frames)
+                            } finally {
+                                image.close()
+                            }
+                            frames++
+                        } else {
+                            AppLog.log("getOutputImage returned null at outIdx=$outIdx pts=${info.presentationTimeUs}")
                         }
-                        frames++
-                    } else {
-                        AppLog.log("decoder output buffer outIdx=$outIdx pts=${info.presentationTimeUs} produced no image")
                     }
+                    dec.releaseOutputBuffer(outIdx, false)
                     decodeNs += System.nanoTime() - t0
                     if (eos) outputDone = true
                 }
@@ -165,33 +162,67 @@ class SequentialVideoDecoder(
         } finally {
             try { decoder?.stop() } catch (_: Throwable) {}
             try { decoder?.release() } catch (_: Throwable) {}
-            reader.close()
             extractor.release()
         }
     }
 
-    /** RGBA_8888 Image (single plane) -> ARGB_8888 Bitmap, handling row padding. */
-    private fun imageToBitmap(image: Image): Bitmap {
+    /**
+     * YUV_420_888 Image -> ARGB_8888 Bitmap scaled to (outW x outH).
+     * Handles both planar (I420) and semi-planar (NV12) chroma layouts by reading
+     * per-pixel with the plane strides; packs into NV12 and converts via OpenCV.
+     */
+    private fun yuvImageToBitmap(image: Image, outW: Int, outH: Int): Bitmap {
+        if (image.format != ImageFormat.YUV_420_888) {
+            throw IllegalStateException("unsupported decoder image format: ${image.format}")
+        }
         val w = image.width
         val h = image.height
-        val plane = image.planes[0]
-        val buf = plane.buffer
-        val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
-        if (plane.pixelStride == 4 && plane.rowStride == w * 4) {
-            buf.position(0)
-            bmp.copyPixelsFromBuffer(buf)
-        } else {
-            val px = ByteArray(w * h * 4)
-            val row = ByteArray(plane.rowStride)
+        val yP = image.planes[0]
+        val uP = image.planes[1]
+        val vP = image.planes[2]
+        val nv12 = ByteArray(w * h * 3 / 2)
+
+        val yBuf = yP.buffer
+        if (yP.pixelStride == 1 && yP.rowStride == w) {
+            var off = 0
             for (r in 0 until h) {
-                buf.position(r * plane.rowStride)
-                buf.get(row, 0, plane.rowStride.coerceAtMost(buf.remaining()))
-                for (c in 0 until w) {
-                    System.arraycopy(row, c * plane.pixelStride, px, (r * w + c) * 4, 4)
-                }
+                yBuf.position(r * yP.rowStride)
+                yBuf.get(nv12, off, w)
+                off += w
             }
-            bmp.copyPixelsFromBuffer(ByteBuffer.wrap(px))
+        } else {
+            var off = 0
+            for (r in 0 until h) {
+                val base = r * yP.rowStride
+                for (c in 0 until w) nv12[off + c] = yBuf.get(base + c * yP.pixelStride)
+                off += w
+            }
         }
+
+        val uBuf = uP.buffer
+        val vBuf = vP.buffer
+        var coff = w * h
+        for (r in 0 until h / 2) {
+            val uBase = r * uP.rowStride
+            val vBase = r * vP.rowStride
+            for (c in 0 until w / 2) {
+                nv12[coff] = vBuf.get(vBase + c * vP.pixelStride)     // V first (NV12 order)
+                nv12[coff + 1] = uBuf.get(uBase + c * uP.pixelStride) // then U
+                coff += 2
+            }
+        }
+
+        val yuv = Mat(h * 3 / 2, w, CvType.CV_8UC1)
+        yuv.put(0, 0, nv12)
+        val bgr = Mat()
+        Imgproc.cvtColor(yuv, bgr, Imgproc.COLOR_YUV2BGR_NV12)
+        yuv.release()
+        val scaled = Mat()
+        Imgproc.resize(bgr, scaled, Size(outW.toDouble(), outH.toDouble()), 0.0, 0.0, Imgproc.INTER_AREA)
+        bgr.release()
+        val bmp = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+        Utils.matToBitmap(scaled, bmp)
+        scaled.release()
         return bmp
     }
 }

@@ -15,6 +15,11 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // capture Java-level crashes/Errors on any thread into the run log (native
+        // SIGSEGV still kills silently, but the last AppLog line then shows the step)
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            AppLog.error("UNCAUGHT in thread ${t.name}", e)
+        }
         setContentView(R.layout.activity_main)
         setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
 
