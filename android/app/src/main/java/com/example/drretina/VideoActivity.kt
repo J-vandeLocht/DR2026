@@ -246,10 +246,19 @@ class VideoActivity : AppCompatActivity() {
                         val frameProb = pipeline.segProbMat(bgr) // pad + ONNX + prob back at work res
                         acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
                         t = System.nanoTime()
-                        val dpMat = Mat()
-                        Imgproc.resize(frameProb, dpMat, Size(origDispW.toDouble(), origDispH.toDouble()))
+                        // frameProb is the mask of the SQUARE model frame; the overlay lives on
+                        // the full (portrait) original frame -> paste the square mask centered
+                        val sideDisp = minOf(origDispW, origDispH)
+                        val sqMat = Mat()
+                        Imgproc.resize(frameProb, sqMat, Size(sideDisp.toDouble(), sideDisp.toDouble()))
+                        val dpMat = Mat.zeros(origDispH, origDispW, CvType.CV_32FC1)
+                        sqMat.copyTo(dpMat.submat(
+                            (origDispH - sideDisp) / 2, (origDispH + sideDisp) / 2,
+                            (origDispW - sideDisp) / 2, (origDispW + sideDisp) / 2
+                        ))
                         val dp = FloatArray(origDispH * origDispW)
                         dpMat.get(0, 0, dp)
+                        sqMat.release()
                         val halfMat = Mat()
                         Imgproc.resize(frameProb, halfMat, Size(halfW.toDouble(), halfH.toDouble()))
                         val pf = FloatArray(halfH * halfW)
