@@ -54,7 +54,7 @@ class SequentialVideoDecoder(
         fun probe(context: Context, uri: Uri): VideoInfo {
             val extractor = MediaExtractor()
             try {
-                extractor.setDataSource(context, uri)
+                extractor.setDataSource(context, uri, null)
                 val track = selectVideoTrack(extractor)
                 val format = extractor.getTrackFormat(track)
                 return VideoInfo(
@@ -74,7 +74,7 @@ class SequentialVideoDecoder(
                 val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
                 if (mime != null && mime.startsWith("video/")) return i
             }
-            throw IllegalStateException("no video track in $uri")
+            throw IllegalStateException("no video track found")
         }
     }
 
@@ -95,7 +95,7 @@ class SequentialVideoDecoder(
         var frames = 0L
         var decodeNs = 0L
         try {
-            extractor.setDataSource(context, uri)
+            extractor.setDataSource(context, uri, null)
             val track = selectVideoTrack(extractor)
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
