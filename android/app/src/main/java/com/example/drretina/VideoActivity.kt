@@ -30,8 +30,8 @@ import kotlin.math.roundToInt
  *   bottom card : informative-only clip (lens crops with cls prob >= 0.5)
  *
  * Frames come from SequentialVideoDecoder: a sequential MediaExtractor + MediaCodec
- * (hardware decoder) pass per sweep, decoding every frame exactly once in presentation
- * order and scaling to working resolution through an ImageReader surface.
+ * (hardware decoder, buffer-mode output) pass per sweep, decoding every frame exactly
+ * once in presentation order and converting/scaling to working resolution via OpenCV.
  * MediaMetadataRetriever.getFrameAtTime is random access (seek to the nearest keyframe
  * + decode forward, ~300 ms/call at 1080p30) and was the bottleneck. Two sequential
  * sweeps over the video: sweep 1 runs seg once per second, sweep 2 processes every
