@@ -133,28 +133,29 @@ class SequentialVideoDecoder(
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
                     // the ImageReader surface fixes the output size; nothing to do
                 } else if (outIdx >= 0) {
+                    // Surface output: info.size is 0 for every frame -- the picture goes
+                    // to the ImageReader surface via releaseOutputBuffer(render=true), so
+                    // do NOT gate on info.size here (that silently drops every frame).
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
-                    if (info.size > 0) {
-                        dec.releaseOutputBuffer(outIdx, false)
-                        // the rendered frame reaches the ImageReader asynchronously;
-                        // give it a short bounded chance before giving up on it
-                        var image = reader.acquireNextImage()
-                        var waitedMs = 0
-                        while (image == null && waitedMs < 50) {
-                            Thread.sleep(2)
-                            waitedMs += 2
-                            image = reader.acquireNextImage()
+                    dec.releaseOutputBuffer(outIdx, !eos)
+                    // the rendered frame reaches the ImageReader asynchronously;
+                    // give it a short bounded chance before giving up on it
+                    var image = reader.acquireNextImage()
+                    var waitedMs = 0
+                    while (image == null && waitedMs < 50) {
+                        Thread.sleep(2)
+                        waitedMs += 2
+                        image = reader.acquireNextImage()
+                    }
+                    if (image != null) {
+                        try {
+                            onFrame(imageToBitmap(image), info.presentationTimeUs, frames)
+                        } finally {
+                            image.close()
                         }
-                        if (image != null) {
-                            try {
-                                onFrame(imageToBitmap(image), info.presentationTimeUs, frames)
-                            } finally {
-                                image.close()
-                            }
-                            frames++
-                        }
+                        frames++
                     } else {
-                        dec.releaseOutputBuffer(outIdx, false)
+                        AppLog.log("decoder output buffer outIdx=$outIdx pts=${info.presentationTimeUs} produced no image")
                     }
                     decodeNs += System.nanoTime() - t0
                     if (eos) outputDone = true
