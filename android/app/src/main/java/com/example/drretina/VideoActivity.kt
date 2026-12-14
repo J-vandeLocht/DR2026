@@ -29,11 +29,13 @@ import kotlin.math.roundToInt
  *   middle card : LENS-cropped video (ellipse lens crop per processed frame)
  *   bottom card : informative-only clip (lens crops with cls prob >= 0.5)
  *
- * Frames come from MediaMetadataRetriever.getFrameAtTime (framework decodes and
- * color-converts for us -- no manual native buffer handling). Two sweeps over the
- * video: phase 1 runs seg once per second, phase 2 processes every step-th frame.
- * OPTION_CLOSEST is used so we get the true frame at each timestamp (CLOSEST_SYNC
- * would return the nearest keyframe ~1/s and the video would crawl at ~1 fps).
+ * Frames come from SequentialVideoDecoder: a sequential MediaExtractor + MediaCodec
+ * (hardware decoder) pass per sweep, decoding every frame exactly once in presentation
+ * order and scaling to working resolution through an ImageReader surface.
+ * MediaMetadataRetriever.getFrameAtTime is random access (seek to the nearest keyframe
+ * + decode forward, ~300 ms/call at 1080p30) and was the bottleneck. Two sequential
+ * sweeps over the video: sweep 1 runs seg once per second, sweep 2 processes every
+ * step-th frame.
  *
  * Orientation: the videos are always horizontal (landscape) -- we use them exactly as
  * decoded, no rotation is applied.
@@ -137,16 +139,18 @@ class VideoActivity : AppCompatActivity() {
         Thread {
             val wall0 = System.nanoTime()
             try {
-                val retriever = MediaMetadataRetriever()
-                retriever.setDataSource(this, uri)
-                val durMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
-                val fps = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
+                // Metadata only (duration/fps) -- cheap, decodes nothing.
+                val meta = MediaMetadataRetriever()
+                meta.setDataSource(this, uri)
+                val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+                val fps = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
+                meta.release()
                 // Orientation: videos are always horizontal -- use the decoded frames as-is
                 // (no rotation, KEY_ROTATION metadata deliberately ignored).
-                val probe = retriever.getFrameAtTime(0, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                val fw = probe?.width ?: 1920   // frame dims as decoded (horizontal)
-                val fh = probe?.height ?: 1080
+                val vinfo = SequentialVideoDecoder.probe(this, uri)
+                val fw = vinfo.width    // frame dims as decoded (horizontal)
+                val fh = vinfo.height
                 val workW = fw / 2
                 val workH = fh / 2 // working resolution for masks/crops
                 val halfW = workW / 2
@@ -163,68 +167,66 @@ class VideoActivity : AppCompatActivity() {
                 val counts = mutableMapOf<String, Int>()
                 var frameErrors = 0
 
-                // ---- phase 1 (sweep 1): seg once per second -> per-second prob masks ----
-                val probHalf = ArrayList<FloatArray>() // [nSec] halfH*halfW, prob in the working frame
-                val probDisp = ArrayList<FloatArray>() // [nSec] dispH*dispW, for the overlay
-                for (k in 0 until nSec) {
-                    try {
-                        var t = System.nanoTime()
-                        // OPTION_CLOSEST (not CLOSEST_SYNC): the actual frame at second k
-                        val raw = retriever.getFrameAtTime(k * 1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST)
-                        acc("sample seg frame (1/s)", sums, counts, t)
-                        if (raw == null) {
-                            probHalf.add(FloatArray(halfH * halfW))
-                            probDisp.add(FloatArray(dispH * dispW))
-                            continue
-                        }
-                        val frame = raw
-                        val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
-                        val bgr = pipeline.bitmapToBgr(work)
-                        t = System.nanoTime()
-                        val frameProb = pipeline.segProbMat(bgr) // pad + ONNX + prob back at work res
-                        acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
-                        t = System.nanoTime()
-                        val dpMat = Mat()
-                        Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
-                        val dp = FloatArray(dispH * dispW)
-                        dpMat.get(0, 0, dp)
-                        val halfMat = Mat()
-                        Imgproc.resize(frameProb, halfMat, Size(halfW.toDouble(), halfH.toDouble()))
-                        val pf = FloatArray(halfH * halfW)
-                        halfMat.get(0, 0, pf)
-                        dpMat.release(); halfMat.release(); frameProb.release()
-                        probHalf.add(pf)
-                        probDisp.add(dp)
-                        acc("seg postproc->masks", sums, counts, t)
-                        runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
-                    } catch (e: Throwable) { frameErrors++ }
+                // ---- sweep 1: seg once per second -> per-second prob masks ----
+                // Sequential decode; the first decoded frame at/after each whole second
+                // stands in for getFrameAtTime(k*1s, OPTION_CLOSEST).
+                val probHalf = Array<FloatArray?>(nSec) { null } // [nSec] halfH*halfW, prob in the working frame
+                val probDisp = Array<FloatArray?>(nSec) { null } // [nSec] dispH*dispW, for the overlay
+                var nextSegSec = 0
+                val sweep1 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, _ ->
+                    val tSec = ptsUs / 1_000_000.0
+                    while (nextSegSec < nSec && tSec >= nextSegSec) {
+                        val k = nextSegSec
+                        try {
+                            val bgr = pipeline.bitmapToBgr(bmp)
+                            var t = System.nanoTime()
+                            val frameProb = pipeline.segProbMat(bgr) // pad + ONNX + prob back at work res
+                            acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
+                            t = System.nanoTime()
+                            val dpMat = Mat()
+                            Imgproc.resize(frameProb, dpMat, Size(dispW.toDouble(), dispH.toDouble()))
+                            val dp = FloatArray(dispH * dispW)
+                            dpMat.get(0, 0, dp)
+                            val halfMat = Mat()
+                            Imgproc.resize(frameProb, halfMat, Size(halfW.toDouble(), halfH.toDouble()))
+                            val pf = FloatArray(halfH * halfW)
+                            halfMat.get(0, 0, pf)
+                            dpMat.release(); halfMat.release(); frameProb.release(); bgr.release()
+                            probDisp[k] = dp
+                            probHalf[k] = pf
+                            acc("seg postproc->masks", sums, counts, t)
+                            runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
+                        } catch (e: Throwable) { frameErrors++ }
+                        nextSegSec++
+                    }
+                }
+                sums["decode sweep 1 (MediaCodec sequential)"] = sweep1.decodeMs
+                counts["decode sweep 1 (MediaCodec sequential)"] = sweep1.frames.toInt().coerceAtLeast(1)
+                // seconds past the last decoded frame keep empty masks (as before)
+                while (nextSegSec < nSec) {
+                    probHalf[nextSegSec] = FloatArray(halfH * halfW)
+                    probDisp[nextSegSec] = FloatArray(dispH * dispW)
+                    nextSegSec++
                 }
 
-                // ---- phase 2 (sweep 2): every step-th frame -> interpolated LENS crop + cls ----
+                // ---- sweep 2: every step-th frame -> interpolated LENS crop + cls ----
                 val origDisp = ArrayList<Bitmap>() // display-res original frames
                 val lensCrops = ArrayList<Bitmap>() // CROP_DISP x CROP_DISP lens crops
                 val clsProbs = ArrayList<Float>()
                 val infoIdx = ArrayList<Int>()     // indices of informative frames (cls >= 0.5)
-                for (i in 0 until nFrames) {
+                val sweep2 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, idx ->
+                    if (idx % step != 0L) return@decode
+                    val tSec = ptsUs / 1_000_000.0
                     try {
-                        val tSec = i * step / fps
-                        var t = System.nanoTime()
-                        // OPTION_CLOSEST: decode the true frame at tSec. CLOSEST_SYNC would
-                        // return the nearest keyframe (~1/s) and the video would crawl at ~1 fps.
-                        val raw = retriever.getFrameAtTime((tSec * 1_000_000).toLong(), MediaMetadataRetriever.OPTION_CLOSEST)
-                        acc("extract frame", sums, counts, t)
-                        if (raw == null) continue
-                        val frame = raw
-                        origDisp.add(Bitmap.createScaledBitmap(frame, dispW, dispH, true))
-                        val work = Bitmap.createScaledBitmap(frame, workW, workH, true)
-                        val bgrWork = pipeline.bitmapToBgr(work)
+                        origDisp.add(Bitmap.createScaledBitmap(bmp, dispW, dispH, true))
+                        val bgrWork = pipeline.bitmapToBgr(bmp)
 
                         // interpolate the per-second prob masks: m = (1-a)*p_k + a*p_{k+1}
-                        t = System.nanoTime()
+                        var t = System.nanoTime()
                         val k = tSec.toInt().coerceAtMost(nSec - 1)
                         val k1 = (k + 1).coerceAtMost(nSec - 1)
                         val a = (tSec - k).toFloat().coerceIn(0f, 1f)
-                        val p0 = probHalf[k]; val p1 = probHalf[k1]
+                        val p0 = probHalf[k]!!; val p1 = probHalf[k1]!!
                         val interp = FloatArray(halfH * halfW)
                         for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
                         acc("mask interp", sums, counts, t)
@@ -255,22 +257,24 @@ class VideoActivity : AppCompatActivity() {
                             q
                         } else 0f
                         cropBgr.release()
+                        bgrWork.release()
                         clsProbs.add(p)
                         if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
-                        if (i % 15 == 0) runOnUiThread { txtResult.text = getString(R.string.processing_video, i + 1, nFrames) }
+                        if (clsProbs.size % 15 == 0) runOnUiThread { txtResult.text = getString(R.string.processing_video, clsProbs.size, nFrames) }
                     } catch (e: Throwable) { frameErrors++ } // one bad frame must not kill the video
                 }
-                retriever.release()
+                sums["decode sweep 2 (MediaCodec sequential)"] = sweep2.decodeMs
+                counts["decode sweep 2 (MediaCodec sequential)"] = sweep2.frames.toInt().coerceAtLeast(1)
                 val wallMs = (System.nanoTime() - wall0) / 1_000_000
                 val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
                 val summary = sums.entries.joinToString("\n") { (lbl, s) ->
                     "$lbl:  mean ${s / counts[lbl]!!} ms  (n=${counts[lbl]})"
-                } + "\nfps=$fps  processed=$nFrames/$nTotal (step=$step)  seconds=$nSec  frameErrors=$frameErrors" +
+                } + "\nfps=$fps  processed=${clsProbs.size}/$nTotal (step=$step)  seconds=$nSec  frameErrors=$frameErrors" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
                     "\nprocessing total:  $wallMs ms"
-                val result = VideoResult(origDisp, probDisp, lensCrops, infoIdx, fps, step, summary)
+                val result = VideoResult(origDisp, probDisp.map { it!! }, lensCrops, infoIdx, fps, step, summary)
                 lastResult = result
                 playVideo(result)
             } catch (e: Throwable) {
