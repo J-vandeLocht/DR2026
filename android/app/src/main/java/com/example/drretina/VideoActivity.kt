@@ -194,8 +194,7 @@ class VideoActivity : AppCompatActivity() {
                 // MediaCodec decodes in CODED orientation; the retriever applies the rotation
                 // metadata. Re-apply it ourselves (the first, retriever-based version got
                 // rotated frames for free from getFrameAtTime).
-                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
-                    ?: meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ROTATION)?.toIntOrNull() ?: 0
+                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
                 meta.release()
                 AppLog.log("metadata: durationMs=$durMs fps=$fps rotation=$rotation segFps=$segFpsSel clsFps=$clsFpsSel")
                 val vinfo = SequentialVideoDecoder.probe(this, uri)
