@@ -138,6 +138,10 @@ class VideoActivity : AppCompatActivity() {
         }
         Thread {
             val wall0 = System.nanoTime()
+            fun elapsedS() = (System.nanoTime() - wall0) / 1_000_000_000
+            val logFile = AppLog.start(this, "video")
+            AppLog.log("uri=$uri")
+            runOnUiThread { txtTimings.text = getString(R.string.log_writing, logFile.absolutePath) }
             try {
                 // Metadata only (duration/fps) -- cheap, decodes nothing.
                 val meta = MediaMetadataRetriever()
@@ -146,9 +150,11 @@ class VideoActivity : AppCompatActivity() {
                 val fps = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
                 meta.release()
+                AppLog.log("metadata: durationMs=$durMs fps=$fps")
                 // Orientation: videos are always horizontal -- use the decoded frames as-is
                 // (no rotation, KEY_ROTATION metadata deliberately ignored).
                 val vinfo = SequentialVideoDecoder.probe(this, uri)
+                AppLog.log("track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} durationUs=${vinfo.durationUs}")
                 val fw = vinfo.width    // frame dims as decoded (horizontal)
                 val fh = vinfo.height
                 val workW = fw / 2
@@ -162,6 +168,8 @@ class VideoActivity : AppCompatActivity() {
                 // process every FRAME_STEP-th frame, but never more than MAX_FRAMES frames
                 val step = maxOf(FRAME_STEP, (nTotal + MAX_FRAMES - 1) / MAX_FRAMES)
                 val nFrames = (nTotal + step - 1) / step
+                AppLog.log("params: work=${workW}x${workH} half=${halfW}x${halfH} disp=${dispW}x${dispH} " +
+                    "nSec=$nSec nTotal=$nTotal step=$step nFrames=$nFrames")
 
                 val sums = mutableMapOf<String, Long>()
                 val counts = mutableMapOf<String, Int>()
@@ -173,11 +181,13 @@ class VideoActivity : AppCompatActivity() {
                 val probHalf = Array<FloatArray?>(nSec) { null } // [nSec] halfH*halfW, prob in the working frame
                 val probDisp = Array<FloatArray?>(nSec) { null } // [nSec] dispH*dispW, for the overlay
                 var nextSegSec = 0
-                val sweep1 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, _ ->
+                val sweep1 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, idx ->
                     val tSec = ptsUs / 1_000_000.0
+                    AppLog.log("sweep1 decoded frame idx=$idx tSec=$tSec")
                     while (nextSegSec < nSec && tSec >= nextSegSec) {
                         val k = nextSegSec
                         try {
+                            AppLog.log("sweep1 seg second ${k + 1}/$nSec (frame idx=$idx)")
                             val bgr = pipeline.bitmapToBgr(bmp)
                             var t = System.nanoTime()
                             val frameProb = pipeline.segProbMat(bgr) // pad + ONNX + prob back at work res
@@ -195,11 +205,21 @@ class VideoActivity : AppCompatActivity() {
                             probDisp[k] = dp
                             probHalf[k] = pf
                             acc("seg postproc->masks", sums, counts, t)
-                            runOnUiThread { txtResult.text = getString(R.string.processing_video, k + 1, nSec) }
-                        } catch (e: Throwable) { frameErrors++ }
+                            AppLog.log("sweep1 seg second ${k + 1}/$nSec done, elapsed=${elapsedS()}s")
+                            runOnUiThread {
+                                txtResult.text = getString(
+                                    R.string.processing_sweep1,
+                                    k + 1, nSec, 100 * (k + 1) / nSec, elapsedS()
+                                )
+                            }
+                        } catch (e: Throwable) {
+                            frameErrors++
+                            AppLog.error("sweep1 seg second $k failed", e)
+                        }
                         nextSegSec++
                     }
                 }
+                AppLog.log("sweep1 done: decodedFrames=${sweep1.frames} decodeMs=${sweep1.decodeMs} frameErrors=$frameErrors")
                 sums["decode sweep 1 (MediaCodec sequential)"] = sweep1.decodeMs
                 counts["decode sweep 1 (MediaCodec sequential)"] = sweep1.frames.toInt().coerceAtLeast(1)
                 // seconds past the last decoded frame keep empty masks (as before)
@@ -260,9 +280,19 @@ class VideoActivity : AppCompatActivity() {
                         bgrWork.release()
                         clsProbs.add(p)
                         if (p >= 0.5f) infoIdx.add(origDisp.size - 1)
-                        if (clsProbs.size % 15 == 0) runOnUiThread { txtResult.text = getString(R.string.processing_video, clsProbs.size, nFrames) }
-                    } catch (e: Throwable) { frameErrors++ } // one bad frame must not kill the video
+                        AppLog.log("sweep2 frame idx=$idx tSec=$tSec cls=$p lens=$hasLens elapsed=${elapsedS()}s")
+                        runOnUiThread {
+                            txtResult.text = getString(
+                                R.string.processing_sweep2,
+                                clsProbs.size, nFrames, 100 * clsProbs.size / nFrames, elapsedS()
+                            )
+                        }
+                    } catch (e: Throwable) { // one bad frame must not kill the video
+                        frameErrors++
+                        AppLog.error("sweep2 frame idx=$idx failed", e)
+                    }
                 }
+                AppLog.log("sweep2 done: decodedFrames=${sweep2.frames} decodeMs=${sweep2.decodeMs} processed=${clsProbs.size} frameErrors=$frameErrors")
                 sums["decode sweep 2 (MediaCodec sequential)"] = sweep2.decodeMs
                 counts["decode sweep 2 (MediaCodec sequential)"] = sweep2.frames.toInt().coerceAtLeast(1)
                 val wallMs = (System.nanoTime() - wall0) / 1_000_000
@@ -273,13 +303,16 @@ class VideoActivity : AppCompatActivity() {
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f  | informative frames: %d/%d (%.0f%%)".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f,
                         infoIdx.size, clsProbs.size, 100.0 * infoIdx.size / clsProbs.size.coerceAtLeast(1)) +
-                    "\nprocessing total:  $wallMs ms"
+                    "\nprocessing total:  $wallMs ms" +
+                    "\nlog: ${logFile.absolutePath}"
+                AppLog.log("summary: " + summary.replace("\n", " | "))
                 val result = VideoResult(origDisp, probDisp.map { it!! }, lensCrops, infoIdx, fps, step, summary)
                 lastResult = result
                 playVideo(result)
             } catch (e: Throwable) {
                 // Throwable (not just Exception): an Error in this thread would otherwise
                 // kill the whole process silently (app "returns to home screen")
+                AppLog.error("processVideo failed after ${elapsedS()}s", e)
                 runOnUiThread {
                     setBusy(false)
                     txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
