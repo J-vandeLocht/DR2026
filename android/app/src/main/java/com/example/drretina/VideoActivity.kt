@@ -2,6 +2,7 @@ package com.example.drretina
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
@@ -10,7 +11,9 @@ import android.os.Looper
 import android.view.View
 import android.widget.Button
 import android.widget.ImageView
+import android.widget.ArrayAdapter
 import android.widget.ProgressBar
+import android.widget.Spinner
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -40,8 +43,9 @@ import kotlin.math.roundToInt
  * sweeps over the video: sweep 1 runs seg once per second, sweep 2 processes every
  * step-th frame.
  *
- * Orientation: the videos are always horizontal (landscape) -- we use them exactly as
- * decoded, no rotation is applied.
+ * Orientation: MediaCodec decodes in coded orientation, so the KEY_ROTATION metadata is
+ * read from MediaMetadataRetriever and re-applied per frame (orientAndSquare), followed
+ * by a center crop to square -- same appearance as the first, retriever-based version.
  *
  * Sweep 1 runs seg on every step-th frame and sweep 2 takes the lens crop of the same
  * frame from its own mask (thr 0.5 -> largest CC -> fitEllipse -> square crop, same as
@@ -63,6 +67,8 @@ class VideoActivity : AppCompatActivity() {
     private lateinit var imgVideoOrig: ImageView
     private lateinit var imgVideoCrop: ImageView
     private lateinit var imgVideoInfo: ImageView
+    private lateinit var spinSegFps: Spinner
+    private lateinit var spinClsFps: Spinner
 
     private val handler = Handler(Looper.getMainLooper())
     private var playRunnable: Runnable? = null
@@ -102,6 +108,15 @@ class VideoActivity : AppCompatActivity() {
         imgVideoOrig = findViewById(R.id.imgVideoOrig)
         imgVideoCrop = findViewById(R.id.imgVideoCrop)
         imgVideoInfo = findViewById(R.id.imgVideoInfo)
+        spinSegFps = findViewById(R.id.spinSegFps)
+        spinClsFps = findViewById(R.id.spinClsFps)
+        val fpsAdapter = ArrayAdapter.createFromResource(
+            this, R.array.fps_options, android.R.layout.simple_spinner_item
+        ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        spinSegFps.adapter = fpsAdapter
+        spinClsFps.adapter = fpsAdapter
+        spinSegFps.setSelection(DEFAULT_SEG_FPS_INDEX) // "5"
+        spinClsFps.setSelection(DEFAULT_CLS_FPS_INDEX) // "15"
 
         btnPickVideo.setOnClickListener { pickVideo.launch("video/*") }
         btnReplay.isEnabled = false
@@ -136,7 +151,20 @@ class VideoActivity : AppCompatActivity() {
         counts[label] = (counts[label] ?: 0) + 1
     }
 
+    /** Rotate by the video's KEY_ROTATION and center-crop to a square (as the first,
+     *  retriever-based version effectively did: getFrameAtTime returns rotated frames). */
+    private fun orientAndSquare(bmp: Bitmap, rotation: Int): Bitmap {
+        val rotated = if (rotation != 0) {
+            val m = Matrix().apply { postRotate(rotation.toFloat()) }
+            Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
+        } else bmp
+        val side = minOf(rotated.width, rotated.height)
+        return Bitmap.createBitmap(rotated, (rotated.width - side) / 2, (rotated.height - side) / 2, side, side)
+    }
+
     private fun processVideo(uri: Uri) {
+        val segFpsSel = (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
+        val clsFpsSel = (spinClsFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         runOnUiThread {
             setBusy(true)
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
@@ -156,30 +184,37 @@ class VideoActivity : AppCompatActivity() {
                 val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
                 val fps = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
+                // MediaCodec decodes in CODED orientation; the retriever applies the rotation
+                // metadata. Re-apply it ourselves (the first, retriever-based version got
+                // rotated frames for free from getFrameAtTime).
+                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull()
+                    ?: meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_ROTATION)?.toIntOrNull() ?: 0
                 meta.release()
-                AppLog.log("metadata: durationMs=$durMs fps=$fps")
-                // Orientation: videos are always horizontal -- use the decoded frames as-is
-                // (no rotation, KEY_ROTATION metadata deliberately ignored).
+                AppLog.log("metadata: durationMs=$durMs fps=$fps rotation=$rotation segFps=$segFpsSel clsFps=$clsFpsSel")
                 val vinfo = SequentialVideoDecoder.probe(this, uri)
                 AppLog.log("track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} durationUs=${vinfo.durationUs}")
-                val fw = vinfo.width    // frame dims as decoded (horizontal)
+                val fw = vinfo.width    // coded frame dims (e.g. 1920x1080 landscape)
                 val fh = vinfo.height
-                val workW = fw / 2
-                val workH = fh / 2 // working resolution for masks/crops
-                val halfW = workW / 2
-                val halfH = workH / 2 // per-frame masks stored at half res (memory bound)
+                val decodeW = fw / 2    // decoder output size (coded orientation)
+                val decodeH = fh / 2
+                // after rotation + center square crop the working frame is square
+                val workSide = minOf(fw, fh) / 2
+                val workW = workSide
+                val workH = workSide
+                val halfW = workSide / 2
+                val halfH = workSide / 2 // masks stored at half res (memory bound)
                 val dispW = DISP_W
                 val dispH = DISP_W // square 512x512 playback display
                 val nTotal = ((durMs / 1000) * fps).toInt().coerceAtLeast(1)
-                // cls at CLS_FPS (capped at MAX_FRAMES frames); seg at SEG_FPS (sparser)
+                // cls at the chosen cls fps (capped at MAX_FRAMES frames); seg at the chosen seg fps
                 val step = maxOf(
-                    (fps / CLS_FPS).roundToInt().coerceAtLeast(1),
+                    (fps / clsFpsSel).roundToInt().coerceAtLeast(1),
                     (nTotal + MAX_FRAMES - 1) / MAX_FRAMES
                 )
-                val segStep = maxOf((fps / SEG_FPS).roundToInt().coerceAtLeast(1), 1)
+                val segStep = maxOf((fps / segFpsSel).roundToInt().coerceAtLeast(1), 1)
                 val nFrames = (nTotal + step - 1) / step       // cls frames
                 val nSeg = (nTotal + segStep - 1) / segStep     // seg masks
-                AppLog.log("params: work=${workW}x${workH} half=${halfW}x${halfH} disp=${dispW}x${dispH} " +
+                AppLog.log("params: decode=${decodeW}x${decodeH} work=${workW}x${workH} disp=${dispW}x${dispH} " +
                     "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep (~${fps / segStep}fps, nSeg=$nSeg) " +
                     "step=$step (~${fps / step}fps, nFrames=$nFrames)")
 
@@ -190,8 +225,9 @@ class VideoActivity : AppCompatActivity() {
                 // ---- sweep 1: seg every segStep-th frame (5 fps) -> per-seg-frame masks ----
                 val probHalf = Array<FloatArray?>(nSeg) { null } // [nSeg] halfH*halfW
                 val probDisp = Array<FloatArray?>(nSeg) { null } // [nSeg] dispH*dispW, overlay
-                val sweep1 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, idx ->
+                val sweep1 = SequentialVideoDecoder(this, uri).decode(decodeW, decodeH) { raw, ptsUs, idx ->
                     if (idx % segStep != 0L) return@decode
+                    val bmp = orientAndSquare(raw, rotation)
                     val k = (idx / segStep).toInt().coerceAtMost(nSeg - 1)
                     AppLog.log("sweep1 decoded frame idx=$idx tSec=${ptsUs / 1_000_000.0} -> seg k=$k")
                     try {
@@ -240,8 +276,9 @@ class VideoActivity : AppCompatActivity() {
                 val lensCrops = ArrayList<ByteArray>() // JPEG CROP_DISP x CROP_DISP lens crops
                 val clsProbs = ArrayList<Float>()
                 val infoIdx = ArrayList<Int>()     // indices of informative frames (cls >= 0.5)
-                val sweep2 = SequentialVideoDecoder(this, uri).decode(workW, workH) { bmp, ptsUs, idx ->
+                val sweep2 = SequentialVideoDecoder(this, uri).decode(decodeW, decodeH) { raw, ptsUs, idx ->
                     if (idx % step != 0L) return@decode
+                    val bmp = orientAndSquare(raw, rotation)
                     val tSec = ptsUs / 1_000_000.0
                     try {
                         origDisp.add(jpeg(Bitmap.createScaledBitmap(bmp, dispW, dispH, true)))
@@ -433,10 +470,11 @@ class VideoActivity : AppCompatActivity() {
 
     private companion object {
         const val MODEL_INPUT = 128      // seg + cls ONNX input resolution (models are size-agnostic)
-        const val SEG_FPS = 5f           // seg runs at 5 fps -> every segStep-th frame
-        const val CLS_FPS = 15f          // crop+cls run at 15 fps -> every step-th frame
         const val MAX_FRAMES = 900       // safety cap on cls frame count (frames stored as JPEG)
         const val DISP_W = 512           // playback videos are 512x512
         const val CROP_DISP = 512        // stored lens-crop size per frame
+        // indices into R.array.fps_options: "5" and "15"
+        const val DEFAULT_SEG_FPS_INDEX = 3
+        const val DEFAULT_CLS_FPS_INDEX = 5
     }
 }

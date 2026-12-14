@@ -17,8 +17,19 @@
     <string name="label_video_lens">Lens-cropped video (ellipse crop per frame, original fps)</string>
     <string name="label_video_info">Informative frames only (lens crops, cls ≥ 0.5, original fps)</string>
     <string name="processing_video">Processing… %1$d/%2$d</string>
-    <string name="processing_sweep1">Sweep 1/2 (seg @5fps): %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
-    <string name="processing_sweep2">Sweep 2/2 (crop+cls @15fps): %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
+    <string name="processing_sweep1">Sweep 1/2 (seg): %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
+    <string name="processing_sweep2">Sweep 2/2 (crop+cls): %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
+    <string name="label_seg_fps">Seg fps</string>
+    <string name="label_cls_fps">Cls fps</string>
+    <string-array name="fps_options">
+        <item>1</item>
+        <item>2</item>
+        <item>3</item>
+        <item>5</item>
+        <item>10</item>
+        <item>15</item>
+        <item>30</item>
+    </string-array>
     <string name="log_writing">Log file: %1$s</string>
     <string name="playing_video">Playing videos (original fps)…</string>
 </resources>
