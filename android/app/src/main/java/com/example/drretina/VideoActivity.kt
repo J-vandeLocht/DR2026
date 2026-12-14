@@ -209,12 +209,11 @@ class VideoActivity : AppCompatActivity() {
                 val workH = workSide
                 val halfW = workSide / 2
                 val halfH = workSide / 2 // masks stored at half res (memory bound)
-                // original video: rotated, native aspect, long side capped for playback runtime
+                // original video: rotated, native aspect, scaled to ORIG_DISP_W px width
                 val rotW = if (rotation % 180 != 0) fh else fw
                 val rotH = if (rotation % 180 != 0) fw else fh
-                val os = ORIG_DISP_LONG.toDouble() / maxOf(rotW, rotH)
-                val origDispW = (rotW * os).roundToInt().coerceAtLeast(1)
-                val origDispH = (rotH * os).roundToInt().coerceAtLeast(1)
+                val origDispW = ORIG_DISP_W
+                val origDispH = (rotH * ORIG_DISP_W.toDouble() / rotW).roundToInt().coerceAtLeast(1)
                 val nTotal = ((durMs / 1000) * fps).toInt().coerceAtLeast(1)
                 // cls at the chosen cls fps (capped at MAX_FRAMES frames); seg at the chosen seg fps
                 val step = maxOf(
@@ -492,9 +491,10 @@ class VideoActivity : AppCompatActivity() {
     private companion object {
         const val MODEL_INPUT = 128      // seg + cls ONNX input resolution (models are size-agnostic)
         const val MAX_FRAMES = 900       // safety cap on cls frame count (frames stored as JPEG)
-        const val CROP_DISP = 512        // seg/cls output (lens crop + informative clip): 512x512
-        const val ORIG_DISP_LONG = 960   // original video displayed rotated at native aspect,
-                                         // long side capped at 960 (per-tick overlay loop runs in Java)
+        const val CROP_DISP = 128        // seg/cls output (lens crop + informative clip): 128x128
+        const val ORIG_DISP_W = 128      // displayed videos are scaled to 128 px width (native
+                                         // aspect for the original); keeps the per-tick overlay
+                                         // loop fast and the stored masks/JPEGs small (no OOM)
         // indices into R.array.fps_options: "5" and "15"
         const val DEFAULT_SEG_FPS_INDEX = 3
         const val DEFAULT_CLS_FPS_INDEX = 5
