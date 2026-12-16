@@ -9,8 +9,8 @@ It runs the two chosen fold-0 models fully on the phone (no server, no internet)
   → largest connected component → ellipse fit → square retina crop
 - **cls** `cls_b0_256` (EfficientNet-B0 @ 256×256 + CLAHE): informative-frame probability
 
-The app mirrors the server pipeline exactly (`monai_preproc/crop_inf.py`,
-`monai_preproc/transforms.py`, `monai_preproc/eval_cc.py`,
+The app mirrors the server pipeline exactly (`preproc_experiments/crops.py`,
+`preproc_experiments/transforms.py`, `preproc_experiments/masks.py`,
 `informative_frames/crop_frames.py`) — same pad-to-square, resize, ImageNet
 normalization, 0.5 threshold, CC + `fitEllipse`, square crop, CLAHE.
 
@@ -24,10 +24,10 @@ the exported `.ptl` comes from a newer torch — `.onnx` has no such version cou
 ```bash
 git checkout vibe/android-export-1ebe19 && git pull
 pip install onnx onnxruntime   # once
-python -u -m monai_preproc.export_mobile --stage seg --backend onnx \
-  --checkpoint results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth --fold 0 --parity 8
-python -u -m monai_preproc.export_mobile --stage cls --backend onnx \
-  --checkpoint results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth --fold 0 --parity 8
+python -u -m preproc_experiments.export_mobile --stage seg --backend onnx \
+  --checkpoint preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.pth --fold 0 --parity 8
+python -u -m preproc_experiments.export_mobile --stage cls --backend onnx \
+  --checkpoint preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.pth --fold 0 --parity 8
 ```
 
 This writes `seg_fold_0.onnx` (~32 MB) and `cls_fold_0.onnx` (~16 MB) next to the
@@ -44,8 +44,8 @@ cd DR2026 && git checkout vibe/android-export-1ebe19 && git pull
 
 # fetch the two models from the server into the project's assets (gitignored):
 mkdir -p android/app/src/main/assets
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx android/app/src/main/assets/
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx android/app/src/main/assets/
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android/app/src/main/assets/
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android/app/src/main/assets/
 ```
 
 Windows PowerShell equivalent:
@@ -53,8 +53,8 @@ Windows PowerShell equivalent:
 ```powershell
 cd $HOME\DR2026; git checkout vibe/android-export-1ebe19; git pull
 New-Item -ItemType Directory -Force android\app\src\main\assets
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx android\app\src\main\assets\
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx android\app\src\main\assets\
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android\app\src\main\assets\
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android\app\src\main\assets\
 ```
 
 Android Studio:
