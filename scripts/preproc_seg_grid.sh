@@ -15,7 +15,7 @@
 #        ONLY="unetpp_b0_128,unet_b0_128" sbatch scripts/preproc_seg_grid.sh
 #        MODE=normal sbatch scripts/preproc_seg_grid.sh         # disable the lens swap
 #        NO_TRAIN=1 sbatch scripts/preproc_seg_grid.sh          # re-evaluate existing checkpoints
-#        PATIENCE=0 sbatch scripts/preproc_seg_grid.sh           # disable early stopping (default: 3)
+#        PATIENCE=3 sbatch scripts/preproc_seg_grid.sh           # enable early stopping (default: off)
 
 set -e
 source ~/.bashrc
@@ -27,7 +27,7 @@ OUT_DIR=${OUT_DIR:-preproc_experiments/results/seg}
 FOLDS=${FOLDS:-"0 1 2 3 4"}
 MODE=${MODE:-special}
 ONLY=${ONLY:-}
-EPOCHS=${EPOCHS:-40}
+EPOCHS=${EPOCHS:-50}
 PATIENCE=${PATIENCE:-}
 K=${K:-10}
 NUM_WORKERS=${NUM_WORKERS:-8}

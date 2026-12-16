@@ -31,8 +31,9 @@ class PreprocConfig:
     seg_img_size: int = 128
     batch_size: int = 16
     lr: float = 1e-4
-    epochs: int = 40
-    patience: int = 3                   # early stopping; 0 disables
+    epochs: int = 50                    # seg stage epochs (default 50)
+    cls_epochs: int = 10                # cls stage epochs (default 10)
+    patience: int = 0                   # early stopping; 0 = disabled (default: no patience)
     mode: str = "special"                # "special" = lens-swap augmentation, "normal" = plain
     k: int = 10                         # lens-size clusters for the swap groups
     cls_arch: str = "efficientnet"
@@ -50,7 +51,8 @@ class PreprocConfig:
 
 
 def _seg_cfg(name, arch, backbone, size):
-    bs = 16 if size <= 256 else (8 if size <= 512 else 4)
+    # batch sizes sized for an A40 (48 GB VRAM, with AMP)
+    bs = 64 if size <= 128 else (32 if size <= 256 else 8)
     return PreprocConfig(name=name, seg_arch=arch, seg_backbone=backbone,
                          seg_img_size=size, batch_size=bs, pretrained=True)
 
@@ -66,7 +68,7 @@ for _arch in ("unetpp", "unet"):
 
 
 def _cls_cfg(name, backbone, size):
-    bs = 32 if size <= 256 else (16 if size <= 384 else 8)
+    bs = 128 if size <= 128 else (64 if size <= 256 else 16)
     return PreprocConfig(name=name, cls_arch="efficientnet", cls_backbone=backbone,
                          cls_img_size=size, cls_batch_size=bs, pretrained=True)
 

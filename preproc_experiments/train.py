@@ -175,7 +175,7 @@ def train_cls(cfg: PreprocConfig, fold, info_split_csv, train_crops_dir, val_cro
     if device.type == "cuda":
         torch.backends.cudnn.benchmark = True
     seed_everything(seed)
-    epochs = cfg.epochs if epochs is None else epochs
+    epochs = cfg.cls_epochs if epochs is None else epochs
     batch_size = cfg.cls_batch_size if batch_size is None else batch_size
     lr = cfg.lr if lr is None else lr
     patience = cfg.patience if patience is None else patience

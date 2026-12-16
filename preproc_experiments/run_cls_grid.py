@@ -115,7 +115,7 @@ def main(argv=None):
                         help="comma-separated cls config names, e.g. cls_b0_128,cls_b1_256")
     parser.add_argument("--epochs", type=int, default=None)
     parser.add_argument("--patience", type=int, default=None,
-                        help="early stopping patience; 0 disables (default: config value, 3)")
+                        help="early stopping patience; 0 disables (default: 0 = no early stopping)")
     parser.add_argument("--no-train", action="store_true",
                         help="only evaluate existing checkpoints")
     parser.add_argument("--amp", action="store_true")

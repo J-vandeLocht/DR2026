@@ -31,7 +31,7 @@ python -u -m preproc_experiments.run_cls_grid --seg_config unetpp_b0_128
 Shell wrappers for SLURM: `scripts/preproc_seg_grid.sh`, `scripts/preproc_cls_grid.sh`.
 Useful flags: `--folds 0 1` (quick first pass; default is all 5 folds),
 `--only unetpp_b0_128,unet_b0_128`, `--mode normal` (disable the lens swap;
-`special` is the default), `--epochs`, `--patience 0`, `--no-train`
+`special` is the default), `--epochs` (default 50 seg / 10 cls), `--patience` (default 0 = off), `--no-train`
 (re-evaluate existing checkpoints), `--amp`.
 
 ## Grids
