@@ -26,7 +26,7 @@ from torch.utils.data import Dataset
 from cropping.train_segmentation import load_fold as load_seg_fold  # noqa: F401 (re-export)
 
 from .lens_clusters import cluster_annotations
-from .lens_swap import ellipse_mask, swap_lens
+from .lens_swap import FRAME_H, FRAME_W, ellipse_mask, swap_lens
 
 
 class SegDataset(Dataset):
@@ -76,6 +76,9 @@ class SegDataset(Dataset):
         if self.swap:
             host = self.df.iloc[self.rng.choice(self.by_cluster[row["cluster"]])]
             host_img = self._load(host["filename"])
+            # swap_lens works in the square padded frame space (annotation coords)
+            image = cv2.resize(image, (FRAME_W, FRAME_H))
+            host_img = cv2.resize(host_img, (FRAME_W, FRAME_H))
             image = swap_lens(host_img, host, image, row)
             mask = ellipse_mask(host, image.shape[:2])
         if self.transform:

@@ -12,12 +12,17 @@ Each seg checkpoint is evaluated two ways per val fold:
                plot); the post-processing time is measured on the real predicted
                masks and reported as postproc_ms.
 
+All RUNTIMES (latency_ms and postproc_ms) are measured on CPU only -- the
+CC/ellipse post-processing is CPU (cv2), so measuring model latency on CPU too
+keeps the trade-off plot a fair model-time vs postproc-time comparison,
+regardless of the GPU used for training/inference.
+
 Outputs per config in --out_dir: per_image_metrics.csv (per fold+frame IoU for
 both variants + postproc ms) and summary.csv (per fold micro IoU raw/cc_ellipse,
 n_images, plus the cost columns params/flops/latency_ms measured once on the
-fold-0 model at the config's input size). cls: per_image_metrics.csv (fold,
-filename, label, prob) and summary.csv (per fold acc/f1/precision/recall/roc_auc/
-pr_auc + cost columns).
+fold-0 model at the config's input size on CPU). cls: per_image_metrics.csv
+(fold, filename, label, prob) and summary.csv (per fold
+acc/f1/precision/recall/roc_auc/pr_auc + CPU cost columns).
 """
 
 import time
@@ -77,8 +82,8 @@ class _SegEvalDataset(Dataset):
 
 
 def _counts(pred, gt):
-    pred = pred.bool()
-    gt = gt.bool()
+    pred = np.asarray(pred).astype(bool)
+    gt = np.asarray(gt).astype(bool)
     tp = int((pred & gt).sum())
     fp = int((pred & ~gt).sum())
     fn = int((~pred & gt).sum())
@@ -149,8 +154,11 @@ def evaluate_seg(cfg: PreprocConfig, models_dir, ann_csv, splits_csv, img_dir, o
         raise RuntimeError(f"no seg checkpoints found in {models_dir} -- train first (run_seg_grid)")
     per_image = pd.DataFrame(per_image_rows)
     summary = pd.DataFrame(summary_rows)
-    cost = measure_cost(load_seg_model(find_fold_checkpoint(models_dir, "seg_", folds[0]), device, cfg=cfg),
-                        cfg.seg_img_size, device)
+    # runtime is measured on CPU only: the CC/ellipse postproc is CPU, so this keeps
+    # latency_ms and postproc_ms comparable (fair model-time vs postproc-time)
+    cpu = torch.device("cpu")
+    cost = measure_cost(load_seg_model(find_fold_checkpoint(models_dir, "seg_", folds[0]), cpu, cfg=cfg),
+                        cfg.seg_img_size, cpu)
     summary["params"] = cost["params"]
     summary["flops"] = cost["flops"]
     summary["latency_ms"] = cost["latency_ms"]
@@ -228,8 +236,9 @@ def evaluate_cls(cfg: PreprocConfig, models_dir, split_csv, crops_dir, out_dir,
     if not summary_rows:
         raise RuntimeError(f"no cls checkpoints found in {models_dir} -- train first (run_cls_grid)")
     summary = pd.DataFrame(summary_rows)
-    cost = measure_cost(load_cls_model(find_fold_checkpoint(models_dir, "cls_", folds[0]), device, cfg=cfg),
-                        cfg.cls_img_size, device)
+    cpu = torch.device("cpu")  # CPU-only runtime, see evaluate_seg
+    cost = measure_cost(load_cls_model(find_fold_checkpoint(models_dir, "cls_", folds[0]), cpu, cfg=cfg),
+                        cfg.cls_img_size, cpu)
     summary["params"] = cost["params"]
     summary["flops"] = cost["flops"]
     summary["latency_ms"] = cost["latency_ms"]

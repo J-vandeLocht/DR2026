@@ -51,6 +51,8 @@ Useful flags: `--folds 0 1` (quick first pass; default is all 5 folds),
 - Each seg config is evaluated twice: **raw** (thresholded mask) and
   **cc_ellipse** (largest connected component + `cv2.fitEllipse` on that CC -- the
   extraction post-processing; its measured runtime is `postproc_ms`).
+- All runtimes (`latency_ms`, `postproc_ms`) are measured on **CPU only**, so the
+  trade-off plots fairly compare model time vs CC/ellipse time.
 - `seg_tradeoff.png`: runtime per frame (ms; model latency, + postproc for the
   processed variant) vs micro IoU @768. Circle = raw, X = CC+ellipse; orange =
   UNet++, blue = UNet; legend only.

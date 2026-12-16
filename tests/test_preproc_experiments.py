@@ -229,8 +229,8 @@ def test_crops_use_both_mask_variants(tmp_path):
     n_written, n_skipped = crop_informative_frames(
         cfg, seg_models_dir, str(info_csv), str(raw_dir), str(crops_dir),
         swap=False, folds=[0, 1], batch_size=2, device=torch.device("cpu"), log=lambda *a: None)
-    assert n_written + n_skipped == 6  # all 6 frames (val row of their home fold)
-    assert n_written == 6
+    assert n_written + n_skipped == 12  # all 6 frames x 2 variants (val row of their home fold)
+    assert n_written == 12
     for variant in ("raw", "cc_ellipse"):
         files = list((crops_dir / variant).rglob("*.png"))
         assert len(files) == 6 and {p.parent.name for p in files} == {"0", "1"}
@@ -304,6 +304,30 @@ def test_train_cls_and_evaluate_cls_end_to_end(tmp_path):
         assert (out_dir / f).exists(), f
 
 
+def test_seg_cost_measured_on_cpu_only(tmp_path, monkeypatch):
+    """latency_ms must be measured on CPU (like the CC/ellipse postproc), even when
+    evaluation itself runs on another device -- fair model-time vs postproc-time."""
+    import preproc_experiments.evaluate as ev
+    cfg = tiny_cfg()
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    models_dir = tmp_path / "models"
+    train_seg(cfg, 0, str(ann_csv), str(splits_csv), str(img_dir), str(models_dir),
+              mode="normal", epochs=1, batch_size=2, num_workers=0,
+              device=torch.device("cpu"), log=lambda *a: None)
+    seen = {}
+    orig = ev.measure_cost
+
+    def spy(model, img_size, device, **kw):
+        seen["device"] = device
+        return orig(model, img_size, device, **kw)
+
+    monkeypatch.setattr(ev, "measure_cost", spy)
+    ev.evaluate_seg(cfg, str(models_dir), str(ann_csv), str(splits_csv), str(img_dir),
+                    str(tmp_path / "eval"), folds=[0], num_workers=0,
+                    device=torch.device("cpu"), log=lambda *a: None)
+    assert seen["device"].type == "cpu"
+
+
 def test_tradeoff_plots_from_synthetic_frames(tmp_path):
     from preproc_experiments.plot import plot_cls_tradeoff, plot_seg_tradeoff
     seg_df = pd.DataFrame([
@@ -332,7 +356,7 @@ def test_export_torchscript_lite_roundtrip(tmp_path):
     ckpt = tmp_path / "seg_fold_0.pth"
     save_checkpoint(model, cfg, ckpt)
     out = tmp_path / "seg_fold_0.ptl"
-    info = export_torchscript(ckpt, out, log=lambda *a: None)
+    info = export_torchscript(ckpt, out, optimize=False, log=lambda *a: None)  # optimize_for_inference segfaults on some CPU torch builds
     assert out.exists() and info["img_size"] == 64 and info["params"] > 0
     loaded = torch.jit.load(str(out))
     x = torch.randn(1, 3, 64, 64)
@@ -347,7 +371,7 @@ def test_export_parity_check_on_synthetic_val(tmp_path):
     ckpt = tmp_path / "seg_fold_0.pth"
     save_checkpoint(model, cfg, ckpt)
     out = tmp_path / "seg_fold_0.ptl"
-    export_torchscript(ckpt, out, log=lambda *a: None)
+    export_torchscript(ckpt, out, optimize=False, log=lambda *a: None)
     res = parity_check(ckpt, out, 0, str(ann_csv), str(splits_csv), str(img_dir), n=2,
                        log=lambda *a: None)
     assert res["n"] == 2 and res["max_logit_diff"] < 1e-4
