@@ -1,9 +1,10 @@
 #!/bin/bash
 #SBATCH --nodes=1
-#SBATCH --partition=A40medium
-#SBATCH --time=24:00:00
+#SBATCH --partition=A40short
+#SBATCH --time=08:00:00
 #SBATCH --gpus=1
 #SBATCH --ntasks=1
+#SBATCH --nodelist=node-03
 #SBATCH --cpus-per-task=8
 
 # Seg grid search (entry point 1): UNet++ vs UNet, each with EfficientNet
