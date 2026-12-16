@@ -93,8 +93,11 @@ def export_torchscript(checkpoint, out_path, stage="seg", img_size=None, optimiz
     model = _load_model(checkpoint, stage, device)
     model.eval()
     example = torch.zeros(1, 3, s, s, device=device)
+    trace_fn = getattr(torch.jit, "trace", None)  # removed in torch>=2.16 -> internal fallback
+    if trace_fn is None:
+        trace_fn = torch.jit._trace.trace
     with torch.no_grad():
-        traced = torch.jit.trace(model, example, check_trace=False)
+        traced = trace_fn(model, example, check_trace=False)
         if optimize:
             traced = torch.jit.optimize_for_inference(traced)
     out_path = Path(out_path)

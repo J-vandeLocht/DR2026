@@ -331,20 +331,27 @@ def test_seg_cost_measured_on_cpu_only(tmp_path, monkeypatch):
 def test_tradeoff_plots_from_synthetic_frames(tmp_path):
     from preproc_experiments.plot import plot_cls_tradeoff, plot_seg_tradeoff
     seg_df = pd.DataFrame([
-        {"config": "unetpp_b0_128", "arch": "unetpp", "latency_ms": 2.0, "postproc_ms": 0.5,
+        {"config": "unetpp_b0_128", "arch": "unetpp", "backbone": "efficientnet-b0",
+         "img_size": 128, "latency_ms": 2.0, "postproc_ms": 0.5,
          "iou_raw": 0.80, "iou_cc_ellipse": 0.83},
-        {"config": "unet_b0_128", "arch": "unet", "latency_ms": 1.5, "postproc_ms": 0.5,
+        {"config": "unet_b0_128", "arch": "unet", "backbone": "efficientnet-b0",
+         "img_size": 128, "latency_ms": 1.5, "postproc_ms": 0.5,
          "iou_raw": 0.78, "iou_cc_ellipse": 0.81},
-        {"config": "unetpp_b4_768", "arch": "unetpp", "latency_ms": 20.0, "postproc_ms": 3.0,
+        {"config": "unetpp_b4_768", "arch": "unetpp", "backbone": "efficientnet-b4",
+         "img_size": 768, "latency_ms": 20.0, "postproc_ms": 3.0,
          "iou_raw": 0.90, "iou_cc_ellipse": 0.92},
     ])
     png = plot_seg_tradeoff(seg_df, tmp_path / "seg_tradeoff.png")
     assert Path(png).exists()
     cls_df = pd.DataFrame([
-        {"seg_arch": "unetpp", "variant": "raw", "latency_ms": 2.0, "pr_auc": 0.70},
-        {"seg_arch": "unetpp", "variant": "cc_ellipse", "latency_ms": 2.0, "pr_auc": 0.75},
-        {"seg_arch": "unet", "variant": "raw", "latency_ms": 1.5, "pr_auc": 0.68},
-        {"seg_arch": "unet", "variant": "cc_ellipse", "latency_ms": 1.5, "pr_auc": 0.73},
+        {"seg_arch": "unetpp", "backbone": "efficientnet-b4", "img_size": 512,
+         "variant": "raw", "latency_ms": 2.0, "pr_auc": 0.70},
+        {"seg_arch": "unetpp", "backbone": "efficientnet-b4", "img_size": 512,
+         "variant": "cc_ellipse", "latency_ms": 2.0, "pr_auc": 0.75},
+        {"seg_arch": "unet", "backbone": "efficientnet-b0", "img_size": 128,
+         "variant": "raw", "latency_ms": 1.5, "pr_auc": 0.68},
+        {"seg_arch": "unet", "backbone": "efficientnet-b0", "img_size": 128,
+         "variant": "cc_ellipse", "latency_ms": 1.5, "pr_auc": 0.73},
     ])
     png = plot_cls_tradeoff(cls_df, tmp_path / "cls_tradeoff.png")
     assert Path(png).exists()

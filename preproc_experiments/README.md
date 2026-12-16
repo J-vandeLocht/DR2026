@@ -53,12 +53,15 @@ Useful flags: `--folds 0 1` (quick first pass; default is all 5 folds),
   extraction post-processing; its measured runtime is `postproc_ms`).
 - All runtimes (`latency_ms`, `postproc_ms`) are measured on **CPU only**, so the
   trade-off plots fairly compare model time vs CC/ellipse time.
-- `seg_tradeoff.png`: runtime per frame (ms; model latency, + postproc for the
-  processed variant) vs micro IoU @768. Circle = raw, X = CC+ellipse; orange =
-  UNet++, blue = UNet; legend only.
-- `cls_tradeoff.png`: cls latency vs PR-AUC, same marker scheme; circle = cls on
-  raw-mask crops, X = cls on CC+ellipse crops; color = the seg arch that produced
-  the crops (unetpp_/unet_ prefix of `--seg_config`).
+- `seg_tradeoff.png`: runtime per frame (ms, CPU; model latency, + postproc for
+  the processed variant) vs micro IoU @768. Circle = raw, X = CC+ellipse; color =
+  the config variant -- three red-ish shades for UNet++ and three blue-ish for
+  UNet, darkest = B4@768, lightest = B0@128; legend only (lists all variants plus
+  the marker meaning).
+- `cls_tradeoff.png`: cls latency (CPU) vs PR-AUC, same scheme; circle = cls on
+  raw-mask crops, X = cls on CC+ellipse crops; the three shades are the cls
+  variants (B4@512 dark … B0@128 light) within the seg-arch family that
+  produced the crops (red-ish = UNet++, blue-ish = UNet).
 
 ## Layout
 
