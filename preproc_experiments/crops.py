@@ -7,7 +7,9 @@ Takes the seg checkpoints saved by run_seg_grid under
 CSV is cropped by the model of its OWN val fold (anti-leakage: the frame is
 "val" in exactly one fold and "train" in all others, so each frame is cropped
 exactly once, and the cls training samples of fold i are crops made by the
-models that never saw those frames).
+models that never saw those frames). In a single-fold run (only seg_fold_0
+available) every frame is cropped with that one model -- the cls model itself
+still never sees its val frames, which is what the cls protocol controls.
 
 Per frame the seg model predicts at seg_img_size on the square-padded frame;
 the probability mask is mapped back to the native frame and two mask variants
@@ -100,9 +102,18 @@ def crop_informative_frames(seg_cfg: PreprocConfig, seg_models_dir, split_csv, i
 
     models = {}
     for fold in folds:
-        ckpt = find_fold_checkpoint(seg_models_dir, "seg_", fold)
-        models[fold] = load_seg_model(ckpt, device)  # arch from the sidecar: unet or unetpp
-    log(f"loaded seg fold models for folds {sorted(models)} from {seg_models_dir} on {device}")
+        try:
+            ckpt = find_fold_checkpoint(seg_models_dir, "seg_", fold)
+            models[fold] = load_seg_model(ckpt, device)  # arch from the sidecar: unet or unetpp
+        except FileNotFoundError:
+            log(f"WARNING: no seg checkpoint for fold {fold} in {seg_models_dir} -- frames of "
+                f"that home fold will be cropped with the fold-{folds[0]} model instead")
+    if not models:
+        raise RuntimeError(f"no seg checkpoints for folds {folds} in {seg_models_dir} -- "
+                           f"run run_seg_grid first")
+    fallback = models[folds[0]] if folds[0] in models else models[sorted(models)[0]]
+    log(f"loaded seg fold models for folds {sorted(models)} from {seg_models_dir} on {device} "
+        f"(missing home folds fall back to fold {sorted(models)[0]})")
 
     labels = sorted({frame_label[p.name] for p in files})
     for variant in VARIANTS + (tuple(f"{v}_swap" for v in VARIANTS) if swap else ()):
@@ -112,11 +123,11 @@ def crop_informative_frames(seg_cfg: PreprocConfig, seg_models_dir, split_csv, i
     rng = np.random.RandomState(seed)
     ell_rows = []   # per-frame fitted ellipse (for the swap clusters)
     total_written = total_skipped = 0
-    for fold in folds:
+    for fold in sorted({frame_fold[p.name] for p in files}):
         group = [p for p in files if frame_fold[p.name] == fold]
         if not group:
             continue
-        model = models[fold]
+        model = models.get(fold, fallback)  # single-fold runs: crop every frame with the available model
         written = skipped = 0
         for start in tqdm(range(0, len(group), batch_size), desc=f"fold_{fold}", leave=False):
             batch = []

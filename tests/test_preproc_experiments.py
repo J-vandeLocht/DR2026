@@ -239,6 +239,25 @@ def test_crops_use_both_mask_variants(tmp_path):
             assert img is not None and img.shape[0] == img.shape[1]  # square crop
 
 
+def test_crops_single_fold_fallback_crops_all_frames(tmp_path):
+    """With only a fold-0 seg checkpoint, the crop step must still crop EVERY
+    labeled frame with the fold-0 model (fold-0 cls train rows live in other
+    home folds), not just the fold-0 val frames."""
+    from preproc_experiments.crops import crop_informative_frames
+    cfg = tiny_cfg()
+    ann_csv, splits_csv, img_dir = make_seg_fixture(tmp_path)
+    seg_models_dir = tmp_path / "models" / "tiny"
+    train_seg(cfg, 0, str(ann_csv), str(splits_csv), str(img_dir), str(seg_models_dir),
+              mode="normal", epochs=1, batch_size=2, num_workers=0,
+              device=torch.device("cpu"), log=lambda *a: None)  # fold 0 only
+    info_csv, raw_dir = make_cls_fixture(tmp_path, n_frames=6, n_folds=2)
+    crops_dir = tmp_path / "crops" / "tiny"
+    n_written, _ = crop_informative_frames(
+        cfg, seg_models_dir, str(info_csv), str(raw_dir), str(crops_dir),
+        swap=False, folds=[0], batch_size=2, device=torch.device("cpu"), log=lambda *a: None)
+    assert n_written == 12  # all 6 frames x 2 variants, cropped with the fold-0 model
+
+
 def test_run_cls_grid_end_to_end(tmp_path):
     from preproc_experiments.crops import crop_informative_frames
     from preproc_experiments.run_cls_grid import run_cls_grid
