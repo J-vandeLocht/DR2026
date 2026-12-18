@@ -24,6 +24,7 @@ object AppLog {
     private var displayPath: String = ""
     private val timeFmt = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
     private val dateFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
+    private var lastFlushMs = 0L
 
     /** Starts a new run log; returns the user-visible path of the file. */
     @Synchronized
@@ -82,13 +83,18 @@ object AppLog {
         } catch (_: Throwable) {
         }
         out = null
+        lastFlushMs = 0L
     }
 
     private fun write(line: String) {
         try {
             val o = out ?: return
-            o.write("${timeFmt.format(Date())}  $line\n".toByteArray())
-            o.flush()
+            val now = System.currentTimeMillis()
+            o.write("${timeFmt.format(Date(now))}  $line\n".toByteArray())
+            if (now - lastFlushMs >= 250L) {
+                o.flush()
+                lastFlushMs = now
+            }
         } catch (_: Throwable) {
             // logging must never break the app
         }

@@ -66,6 +66,7 @@ class FrameActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (::pipeline.isInitialized) pipeline.close()
+        AppLog.close()
         super.onDestroy()
     }
 
