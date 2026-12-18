@@ -5,9 +5,9 @@ directly, no "New Project", no file copying.
 
 It runs the two chosen fold-0 models fully on the phone (no server, no internet):
 
-- **seg** `unet_b1_768` (FlexibleUNet / EfficientNet-B1 @ 768×768): fundus mask
+- **seg** `unetpp_b0_128` (UNet++ / EfficientNet-B0 @ 128×128): fundus mask
   → largest connected component → ellipse fit → square retina crop
-- **cls** `cls_b0_256` (EfficientNet-B0 @ 256×256 + CLAHE): informative-frame probability
+- **cls** `cls_b0_128` (EfficientNet-B0 @ 128×128 + CLAHE): informative-frame probability
 
 The app mirrors the server pipeline exactly (`preproc_experiments/crops.py`,
 `preproc_experiments/transforms.py`, `preproc_experiments/masks.py`,
@@ -22,7 +22,7 @@ the exported `.ptl` comes from a newer torch — `.onnx` has no such version cou
 ## Step 0 — export the models on the server (repo root, `job_new` env)
 
 ```bash
-git checkout vibe/android-export-1ebe19 && git pull
+git checkout vibe/monai-5400d8 && git pull
 pip install onnx onnxruntime   # once
 python -u -m preproc_experiments.export_mobile --stage seg --backend onnx \
   --checkpoint preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.pth --fold 0 --parity 8
@@ -40,7 +40,7 @@ Terminal on your PC (not the server):
 
 ```bash
 git clone https://github.com/J-vandeLocht/DR2026.git   # skip if you already have a clone
-cd DR2026 && git checkout vibe/android-export-1ebe19 && git pull
+cd DR2026 && git checkout vibe/monai-5400d8 && git pull
 
 # fetch the two models from the server into the project's assets (gitignored):
 mkdir -p android/app/src/main/assets
@@ -51,7 +51,7 @@ scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp
 Windows PowerShell equivalent:
 
 ```powershell
-cd $HOME\DR2026; git checkout vibe/android-export-1ebe19; git pull
+cd $HOME\DR2026; git checkout vibe/monai-5400d8; git pull
 New-Item -ItemType Directory -Force android\app\src\main\assets
 scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android\app\src\main\assets\
 scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android\app\src\main\assets\
@@ -98,15 +98,50 @@ directory from a freshly pulled clone (see Step 1).
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
      the ellipse lens mask overlay, the lens crop, on-device timings, and the
      informative-frame probability.
-   - *Single video*: tap **"Pick video"** → choose an mp4. The whole clip is processed in
-     **two sweeps with `MediaMetadataRetriever`** (the framework decodes and color-converts
-     the frames — no manual native buffer handling): phase 1 runs seg once per second,
-     phase 2 processes every 2nd frame (15 fps at 30 fps native) with a forward-interpolated
-     **ellipse lens crop** + cls. `METADATA_KEY_VIDEO_ROTATION` is applied via
-     `Matrix.postRotate` so portrait videos (coded landscape) show upright. Three synced
-     videos play in **real time at the original fps** (each processed frame is held for
-     2 ticks): original + mask overlay, lens-cropped, informative-only lens crops.
-     **Replay** re-plays the result. Long videos are capped at 900 processed frames.
+   - *Single video*: tap **"Pick video"** → choose an mp4. One sequential
+     **`MediaExtractor` + `MediaCodec`** pass decodes the clip in presentation order. Seg
+     defaults to 5 fps and crop + cls to 15 fps (both selectable). Only the union of those
+     frames is color-converted; a frame needed by both stages is converted once. Cls frames
+     between seg samples wait in a short queue for the next mask, preserving the previous
+     5→15 fps interpolation. `METADATA_KEY_VIDEO_ROTATION` is applied via `Matrix.postRotate`
+     so portrait videos (coded landscape) show upright. Three synced videos play in **real
+     time at the original fps**: original + mask overlay, lens-cropped, and informative-only
+     lens crops. **Replay** re-plays the result. Long videos are capped at 900 seg masks and
+     900 cls frames.
+
+## Performance design and benchmark logs
+
+At 30 fps with the default settings, `segStep=6` and `step=2`. The old implementation decoded
+every frame twice and converted every frame to a Bitmap in both sweeps (60 conversions per
+second of video). The single pass decodes 30 frames and converts only the 15 fps union, so it
+halves hardware decoding and reduces YUV/Bitmap conversion by 4×. At most two cls frames wait
+for the next seg mask with these settings; pending frames hold working-resolution OpenCV mats,
+not full-size Bitmaps.
+
+The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
+NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes
+the previous V-before-U/NV12 and BGR/RGB mismatch, so updated predictions can differ from the old
+color-distorted phone input and should be checked against the server pipeline.
+
+For an S23 before/after comparison, use the same video, model assets, and fps settings. Do one
+warm-up run, then run at least three times and keep the logs from `Download/DRRetina/`. The summary
+reports total wall time and mean milliseconds per invocation for:
+
+- `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
+- `YUV->RGBA + scale`: conversion only, averaged over converted frames;
+- `seg @128` and `cls @128`: preprocessing + ONNX for each model invocation;
+- mask interpolation, ellipse fitting, and lens cropping separately.
+
+Model loading is excluded from `processing total`. Decoder callback work is excluded from both
+decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
+and converted frame counts, frame errors, fps, and frame steps.
+
+Within each model call, ImageNet normalization uses a 256-entry lookup per channel with identical
+float32 values, the CLAHE instance is reused, mask bounds use native `boundingRect`, and temporary
+OpenCV/ONNX resources are released promptly. These changes reduce allocation and native-memory
+pressure without changing the model computation.
+
+These optimizations introduce no quantization, model replacement, or input-resolution change.
 
 ## Troubleshooting
 
@@ -135,9 +170,8 @@ directory from a freshly pulled clone (see Step 1).
 
 ## Notes / later improvements
 
-- Both models run on CPU (XNNPACK) — expect roughly a second for seg @768 on a mid-range
-  phone. Later: NNAPI delegate (`OrtSession.SessionOptions().addNnapi()`) or an
-  int8-quantized `.onnx` to speed this up several-fold.
+- Both models run on CPU (XNNPACK) at 128×128. NNAPI is a possible future experiment, but it
+  needs a separate accuracy and latency comparison on the target phone.
 - Prototype uses the fold-0 checkpoints; a release model should be retrained on all data.
 - Camera capture instead of gallery pick needs CAMERA permission + FileProvider —
   deliberately left out of this minimal version.

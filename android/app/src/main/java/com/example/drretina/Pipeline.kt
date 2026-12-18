@@ -5,7 +5,6 @@ import ai.onnxruntime.OrtEnvironment
 import ai.onnxruntime.OrtSession
 import android.content.Context
 import android.graphics.Bitmap
-import androidx.core.content.ContextCompat
 import org.opencv.android.OpenCVLoader
 import org.opencv.android.Utils
 import org.opencv.core.Core
@@ -38,7 +37,7 @@ fun <T> timed(label: String, timings: MutableList<Pair<String, Long>>, block: ()
  *
  *   seg: pad-to-square -> resize segSize -> ImageNet normalize -> seg_fold_0.onnx (size read from the model)
  *        -> sigmoid prob mask at frame resolution; postproc = thr 0.5 -> largest CC ->
- *        fitEllipse ("lens" mask) -> square crop (crop_inf.py / eval_cc.py parity)
+ *        fitEllipse ("lens" mask) -> square crop (preproc_experiments/crops.py / masks.py)
  *   cls: crop -> resize clsSize -> CLAHE (LAB-L, clip 2.0, tile 8x8, black stays black)
  *        -> ImageNet normalize -> cls_fold_0.onnx -> sigmoid(logit) = informative prob
  *
@@ -56,6 +55,7 @@ class Pipeline(private val context: Context) {
         private set
     var clsSize = 128  // overwritten by inputSizeOf(clsSession) at load
         private set
+    private val clahe by lazy { Imgproc.createCLAHE(2.0, Size(8.0, 8.0)) }
 
     fun loadModels() {
         if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
@@ -109,40 +109,62 @@ class Pipeline(private val context: Context) {
     /** Full seg forward on a BGR frame -> prob mask (CV_32FC1) at the frame's own h x w. */
     fun segProbMat(bgr: Mat): Mat {
         val (sq, yOff, xOff, side) = padToSquare(bgr)
-        val logits = runOnnx(segSession, bgrToOnnxTensor(sq, segSize))
-        val prob = FloatArray(segSize * segSize) { i -> sigmoid(logits[i]) }
+        val logits = try {
+            runOnnx(segSession, bgrToOnnxTensor(sq, segSize))
+        } finally {
+            sq.release()
+        }
         val probMat = Mat(segSize, segSize, CvType.CV_32FC1)
-        probMat.put(0, 0, prob)
         val full = Mat()
-        Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
-        return full.submat(Rect(xOff, yOff, bgr.cols(), bgr.rows()))
+        try {
+            val prob = FloatArray(segSize * segSize) { i -> sigmoid(logits[i]) }
+            probMat.put(0, 0, prob)
+            Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
+            return full.submat(Rect(xOff, yOff, bgr.cols(), bgr.rows()))
+        } finally {
+            probMat.release()
+            full.release()
+        }
     }
 
     /** thr 0.5 -> largest connected component -> cv2.fitEllipse lens mask (CV_8UC1 0/1). */
     fun ellipseMaskFromProb(frameProb: Mat): Mat {
         val bin = Mat()
-        Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT)
         val bin01 = Mat()
-        bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
-        return fitEllipseOnCc(bin01)
+        try {
+            Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT)
+            bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
+            return fitEllipseOnCc(bin01)
+        } finally {
+            bin.release()
+            bin01.release()
+        }
     }
 
     /** Square crop around the mask bbox, black padding outside the frame (crop_and_pad). */
     fun cropFromMask(bgr: Mat, mask: Mat): Mat {
         val nz = MatOfPoint()
         Core.findNonZero(mask, nz)
-        if (nz.empty()) return Mat.zeros(clsSize, clsSize, CvType.CV_8UC3)
-        var x1 = Int.MAX_VALUE; var x2 = 0; var y1 = Int.MAX_VALUE; var y2 = 0
-        for (p in nz.toArray()) {
-            if (p.x < x1) x1 = p.x.toInt()
-            if (p.x > x2) x2 = p.x.toInt()
-            if (p.y < y1) y1 = p.y.toInt()
-            if (p.y > y2) y2 = p.y.toInt()
+        if (nz.empty()) {
+            nz.release()
+            return Mat.zeros(clsSize, clsSize, CvType.CV_8UC3)
         }
-        val x2e = x2 + 1; val y2e = y2 + 1
         val masked = Mat()
-        Core.bitwise_and(bgr, bgr, masked, mask)
-        return cropAndPad(masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0, max(x2e - x1, y2e - y1))
+        try {
+            val bounds = Imgproc.boundingRect(nz)
+            val x1 = bounds.x
+            val y1 = bounds.y
+            val x2e = bounds.x + bounds.width
+            val y2e = bounds.y + bounds.height
+            Core.bitwise_and(bgr, bgr, masked, mask)
+            return cropAndPad(
+                masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0,
+                max(x2e - x1, y2e - y1)
+            )
+        } finally {
+            masked.release()
+            nz.release()
+        }
     }
 
     // ---- cls ---------------------------------------------------------------
@@ -157,78 +179,105 @@ class Pipeline(private val context: Context) {
      *  ImageNet normalize -> NCHW OnnxTensor. */
     fun clsPrepTensor(cropBgr: Mat): OnnxTensor {
         val rgb = Mat()
-        Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
         val resized = Mat()
-        Imgproc.resize(rgb, resized, Size(clsSize.toDouble(), clsSize.toDouble()))
-
-        val ch = ArrayList<Mat>()
-        Core.split(resized, ch)
         val maxc = Mat()
-        Core.max(ch[0], ch[1], maxc)
-        Core.max(maxc, ch[2], maxc)
         val valid = Mat()
-        Core.compare(maxc, Scalar(0.0), valid, Core.CMP_GT)
         val invalid = Mat()
-        Core.bitwise_not(valid, invalid)
-
         val lab = Mat()
-        // OpenCV 4.x Java bindings use COLOR_RGB2Lab / COLOR_Lab2RGB (45 / 57);
-        // the ALL-CAPS names only exist in the Python bindings
-        Imgproc.cvtColor(resized, lab, Imgproc.COLOR_RGB2Lab)
-        val labCh = ArrayList<Mat>()
-        Core.split(lab, labCh)
-        Imgproc.createCLAHE(2.0, Size(8.0, 8.0)).apply(labCh[0], labCh[0])
         val merged = Mat()
-        Core.merge(labCh, merged)
         val out = Mat()
-        Imgproc.cvtColor(merged, out, Imgproc.COLOR_Lab2RGB)
-        out.setTo(Scalar(0.0, 0.0, 0.0), invalid) // keep black pixels black (apply_clahe_cv2)
-        return rgbToOnnxTensor(out)
+        val ch = ArrayList<Mat>()
+        val labCh = ArrayList<Mat>()
+        try {
+            Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
+            Imgproc.resize(rgb, resized, Size(clsSize.toDouble(), clsSize.toDouble()))
+
+            Core.split(resized, ch)
+            Core.max(ch[0], ch[1], maxc)
+            Core.max(maxc, ch[2], maxc)
+            Core.compare(maxc, Scalar(0.0), valid, Core.CMP_GT)
+            Core.bitwise_not(valid, invalid)
+
+            Imgproc.cvtColor(resized, lab, Imgproc.COLOR_RGB2Lab)
+            Core.split(lab, labCh)
+            clahe.apply(labCh[0], labCh[0])
+            Core.merge(labCh, merged)
+            Imgproc.cvtColor(merged, out, Imgproc.COLOR_Lab2RGB)
+            out.setTo(Scalar(0.0, 0.0, 0.0), invalid)
+            return rgbToOnnxTensor(out)
+        } finally {
+            ch.forEach { it.release() }
+            labCh.forEach { it.release() }
+            rgb.release()
+            resized.release()
+            maxc.release()
+            valid.release()
+            invalid.release()
+            lab.release()
+            merged.release()
+            out.release()
+        }
     }
 
     // ---- ONNX / tensors ----------------------------------------------------
 
     fun runOnnx(session: OrtSession, input: OnnxTensor): FloatArray {
-        val name = session.inputNames.iterator().next()
-        val results = session.run(mapOf(name to input))
-        val value = results[0].value
-        results.close()
-        return flattenFloat(value)
-    }
-
-    private fun flattenFloat(v: Any?): FloatArray = when (v) {
-        is FloatArray -> v
-        is Float -> floatArrayOf(v)
-        is Array<*> -> v.flatMap { flattenFloat(it).toList() }.toFloatArray()
-        else -> throw IllegalStateException("unexpected tensor value: ${v?.javaClass}")
+        try {
+            val name = session.inputNames.iterator().next()
+            val results = session.run(mapOf(name to input))
+            try {
+                val tensor = results[0] as? OnnxTensor
+                    ?: throw IllegalStateException("ONNX output is not a tensor")
+                val buffer = tensor.floatBuffer
+                    ?: throw IllegalStateException("ONNX output is not a float tensor")
+                val output = FloatArray(buffer.remaining())
+                buffer.get(output)
+                return output
+            } finally {
+                results.close()
+            }
+        } finally {
+            input.close()
+        }
     }
 
     /** BGR mat -> resized to [size]x[size], RGB, /255, ImageNet-normalized, NCHW OnnxTensor. */
     fun bgrToOnnxTensor(bgr: Mat, size: Int): OnnxTensor {
         val resized = Mat()
-        Imgproc.resize(bgr, resized, Size(size.toDouble(), size.toDouble()))
         val rgb = Mat()
-        Imgproc.cvtColor(resized, rgb, Imgproc.COLOR_BGR2RGB)
-        return rgbToOnnxTensor(rgb)
+        try {
+            Imgproc.resize(bgr, resized, Size(size.toDouble(), size.toDouble()))
+            Imgproc.cvtColor(resized, rgb, Imgproc.COLOR_BGR2RGB)
+            return rgbToOnnxTensor(rgb)
+        } finally {
+            resized.release()
+            rgb.release()
+        }
     }
 
     private fun rgbToOnnxTensor(rgb: Mat): OnnxTensor {
-        val f = Mat()
-        rgb.convertTo(f, CvType.CV_32FC3, 1.0 / 255.0)
-        Core.subtract(f, Scalar(0.485, 0.456, 0.406), f)
-        Core.divide(f, Scalar(0.229, 0.224, 0.225), f)
-        val n = f.rows() * f.cols()
-        val hwc = FloatArray(n * 3)
-        f.get(0, 0, hwc)
+        val rows = rgb.rows()
+        val cols = rgb.cols()
+        val n = rows * cols
+        val hwc = ByteArray(n * 3)
+        rgb.get(0, 0, hwc)
         val chw = FloatArray(n * 3)
-        for (c in 0..2) for (i in 0 until n) chw[c * n + i] = hwc[i * 3 + c]
+        for (c in 0..2) {
+            val normalized = NORMALIZED_RGB[c]
+            var src = c
+            val dst = c * n
+            for (i in 0 until n) {
+                chw[dst + i] = normalized[hwc[src].toInt() and 0xFF]
+                src += 3
+            }
+        }
         return OnnxTensor.createTensor(
             ortEnv, FloatBuffer.wrap(chw),
-            longArrayOf(1, 3, f.rows().toLong(), f.cols().toLong())
+            longArrayOf(1, 3, rows.toLong(), cols.toLong())
         )
     }
 
-    // ---- OpenCV postproc helpers (mirror crop_inf.py / eval_cc.py) ----------
+    // ---- OpenCV postproc helpers (mirror preproc_experiments) ---------------
 
     data class Padded(val sq: Mat, val yOff: Int, val xOff: Int, val side: Int)
 
@@ -237,50 +286,93 @@ class Pipeline(private val context: Context) {
         val side = max(h, w)
         val sq = Mat.zeros(side, side, CvType.CV_8UC3)
         val yOff = (side - h) / 2; val xOff = (side - w) / 2
-        bgr.copyTo(sq.submat(Rect(xOff, yOff, w, h)))
+        val roi = sq.submat(Rect(xOff, yOff, w, h))
+        try {
+            bgr.copyTo(roi)
+        } finally {
+            roi.release()
+        }
         return Padded(sq, yOff, xOff, side)
     }
 
     private fun largestCc(bin01: Mat): Mat {
-        val labels = Mat(); val stats = Mat(); val centroids = Mat()
-        val n = Imgproc.connectedComponentsWithStats(bin01, labels, stats, centroids, 4, CvType.CV_32S)
-        if (n <= 1) return Mat.zeros(bin01.size(), CvType.CV_8UC1)
-        var best = 1
-        for (i in 1 until n) {
-            if (stats.get(i, Imgproc.CC_STAT_AREA)[0] > stats.get(best, Imgproc.CC_STAT_AREA)[0]) best = i
+        val labels = Mat()
+        val stats = Mat()
+        val centroids = Mat()
+        try {
+            val n = Imgproc.connectedComponentsWithStats(
+                bin01, labels, stats, centroids, 4, CvType.CV_32S
+            )
+            if (n <= 1) return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+            var best = 1
+            for (i in 1 until n) {
+                if (stats.get(i, Imgproc.CC_STAT_AREA)[0] >
+                    stats.get(best, Imgproc.CC_STAT_AREA)[0]
+                ) best = i
+            }
+            val cc = Mat()
+            Core.compare(labels, Scalar(best.toDouble()), cc, Core.CMP_EQ)
+            cc.convertTo(cc, CvType.CV_8UC1, 1.0 / 255.0)
+            return cc
+        } finally {
+            labels.release()
+            stats.release()
+            centroids.release()
         }
-        val cc = Mat()
-        Core.compare(labels, Scalar(best.toDouble()), cc, Core.CMP_EQ)
-        cc.convertTo(cc, CvType.CV_8UC1, 1.0 / 255.0)
-        return cc
     }
 
     fun fitEllipseOnCc(bin01: Mat): Mat {
         val cc = largestCc(bin01)
-        if (Core.countNonZero(cc) == 0) return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+        if (Core.countNonZero(cc) == 0) {
+            cc.release()
+            return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+        }
         val contours = ArrayList<MatOfPoint>()
         val hierarchy = Mat()
-        Imgproc.findContours(cc, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_NONE)
-        if (contours.isEmpty()) return cc
-        var contour = contours[0]
-        var bestArea = Imgproc.contourArea(contour)
-        for (c in contours) {
-            val a = Imgproc.contourArea(c)
-            if (a > bestArea) { bestArea = a; contour = c }
+        var keepCc = false
+        try {
+            Imgproc.findContours(
+                cc, contours, hierarchy, Imgproc.RETR_EXTERNAL, Imgproc.CHAIN_APPROX_NONE
+            )
+            if (contours.isEmpty()) {
+                keepCc = true
+                return cc
+            }
+            var contour = contours[0]
+            var bestArea = Imgproc.contourArea(contour)
+            for (c in contours) {
+                val a = Imgproc.contourArea(c)
+                if (a > bestArea) { bestArea = a; contour = c }
+            }
+            if (contour.total() < 5) {
+                keepCc = true
+                return cc
+            }
+            val contour2f = MatOfPoint2f(*contour.toArray())
+            val ellipse = try {
+                Imgproc.fitEllipse(contour2f)
+            } finally {
+                contour2f.release()
+            }
+            val out = Mat.zeros(cc.size(), CvType.CV_8UC1)
+            val axes = Size(
+                max(1, (ellipse.size.width / 2).roundToInt()).toDouble(),
+                max(1, (ellipse.size.height / 2).roundToInt()).toDouble()
+            )
+            Imgproc.ellipse(
+                out,
+                Point(
+                    ellipse.center.x.roundToInt().toDouble(),
+                    ellipse.center.y.roundToInt().toDouble()
+                ),
+                axes, ellipse.angle, 0.0, 360.0, Scalar(1.0), -1
+            )
+            return out
+        } finally {
+            contours.forEach { it.release() }
+            hierarchy.release()
+            if (!keepCc) cc.release()
         }
-        if (contour.total() < 5) return cc
-        val ellipse = Imgproc.fitEllipse(MatOfPoint2f(*contour.toArray()))
-        val out = Mat.zeros(cc.size(), CvType.CV_8UC1)
-        val axes = Size(
-            max(1, (ellipse.size.width / 2).roundToInt()).toDouble(),
-            max(1, (ellipse.size.height / 2).roundToInt()).toDouble()
-        )
-        Imgproc.ellipse(
-            out,
-            Point(ellipse.center.x.roundToInt().toDouble(), ellipse.center.y.roundToInt().toDouble()),
-            axes, ellipse.angle, 0.0, 360.0, Scalar(1.0), -1
-        )
-        return out
     }
 
     fun cropAndPad(src: Mat, cx: Double, cy: Double, size: Int): Mat {
@@ -292,8 +384,14 @@ class Pipeline(private val context: Context) {
         val sx1 = max(0, x1); val sy1 = max(0, y1)
         val sx2 = minOf(w, x2); val sy2 = minOf(h, y2)
         if (sx2 > sx1 && sy2 > sy1) {
-            src.submat(Rect(sx1, sy1, sx2 - sx1, sy2 - sy1))
-                .copyTo(canvas.submat(Rect(sx1 - x1, sy1 - y1, sx2 - sx1, sy2 - sy1)))
+            val srcRoi = src.submat(Rect(sx1, sy1, sx2 - sx1, sy2 - sy1))
+            val dstRoi = canvas.submat(Rect(sx1 - x1, sy1 - y1, sx2 - sx1, sy2 - sy1))
+            try {
+                srcRoi.copyTo(dstRoi)
+            } finally {
+                srcRoi.release()
+                dstRoi.release()
+            }
         }
         return canvas
     }
@@ -302,18 +400,26 @@ class Pipeline(private val context: Context) {
 
     fun bitmapToBgr(b: Bitmap): Mat {
         val rgba = Mat()
-        Utils.bitmapToMat(b, rgba)
         val bgr = Mat()
-        Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
-        return bgr
+        try {
+            Utils.bitmapToMat(b, rgba)
+            Imgproc.cvtColor(rgba, bgr, Imgproc.COLOR_RGBA2BGR)
+            return bgr
+        } finally {
+            rgba.release()
+        }
     }
 
     fun bgrToBitmap(m: Mat): Bitmap {
         val rgba = Mat()
-        Imgproc.cvtColor(m, rgba, Imgproc.COLOR_BGR2RGBA)
-        val b = Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888)
-        Utils.matToBitmap(rgba, b)
-        return b
+        try {
+            Imgproc.cvtColor(m, rgba, Imgproc.COLOR_BGR2RGBA)
+            val b = Bitmap.createBitmap(m.cols(), m.rows(), Bitmap.Config.ARGB_8888)
+            Utils.matToBitmap(rgba, b)
+            return b
+        } finally {
+            rgba.release()
+        }
     }
 
     /** Green semi-transparent overlay on the mask pixels, for display only. */
@@ -343,4 +449,12 @@ class Pipeline(private val context: Context) {
     }
 
     fun sigmoid(x: Float): Float = 1f / (1f + exp(-x))
+
+    private companion object {
+        val MEAN = floatArrayOf(0.485f, 0.456f, 0.406f)
+        val STD = floatArrayOf(0.229f, 0.224f, 0.225f)
+        val NORMALIZED_RGB = Array(3) { c ->
+            FloatArray(256) { value -> (value / 255f - MEAN[c]) / STD[c] }
+        }
+    }
 }
