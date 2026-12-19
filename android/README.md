@@ -123,17 +123,19 @@ probability. Coordinates are normalized to the black-padded square, so they can 
 at any playback size. No probability-mask images or original/lens JPEGs are saved.
 
 Only the current and previous native **128×128** probability masks are retained during analysis.
-For lens/cls, the interpolated map is resized to the padded side and cropped back through the
-padding offsets, matching the reference Python geometry. A component too small to fit an ellipse is
-treated as no lens with score 0, because playback stores ellipse geometry rather than fallback mask
-images. A decoding or processing error aborts the run instead of silently producing a shortened or
-re-timed result.
+For lens/cls, one inverse affine warp maps the interpolated map directly to the native frame through
+the padding offsets, avoiding a full padded float matrix while preserving the reference geometry.
+A component too small to fit an ellipse is treated as no lens with score 0, because playback stores
+ellipse geometry rather than fallback mask images. A decoding or processing error aborts the run
+instead of silently producing a shortened or re-timed result.
 
 Playback reads the CSV and decodes the original MP4 again. The first view is a **512×512** black
 padded square with the interpolated ellipse overlay. The second reconstructs the lens mask and
 places the crop inside a **512×512** square black canvas at cls samples; the crop itself is not
 stretched to fit. The third holds the latest informative crop between informative samples. Playback
-rendering runs on a background decoder thread, while only view updates run on the UI thread.
+uses Android Canvas for padding, ellipse drawing, clipping, cropping, and scaling rather than
+allocating full-frame OpenCV matrices. Rendering runs on a background decoder thread, while only
+view updates run on the UI thread.
 
 After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
 another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces
@@ -154,10 +156,11 @@ samples. At most two cls frames wait for the next seg mask with these settings. 
 full rotated-frame OpenCV mats, not square-cropped mats or JPEGs.
 
 The native 128×128 mask window removes the former working→half-working→working resize round trip.
-For lens/cls, the interpolated map is resized to the padded square and mapped back through the
-padding offsets before ellipse fitting and cropping. This follows the reference Python geometry;
-noisy maps can still produce small differences from older Android logs that used center cropping
-and a half-working-resolution buffer.
+For lens/cls, a direct inverse affine warp replaces allocation and cropping of a full padded float
+matrix. On smooth synthetic masks this retained about 99.95% mask IoU with mean probability
+differences around 0.0002–0.0003; independent per-pixel noise is less stable near the 0.5 threshold.
+This follows the reference Python geometry, but older Android logs that used center cropping and a
+half-working-resolution buffer are not directly comparable.
 
 The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
 NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes

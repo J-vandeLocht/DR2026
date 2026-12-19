@@ -17,9 +17,10 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
+import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.Rect
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
@@ -268,17 +269,36 @@ class VideoActivity : AppCompatActivity() {
                 fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
                     ellipse?.normalizedToPadded(padSide, xOffset, yOffset)
 
+                val scaleX = maskW.toDouble() / padSide
+                val scaleY = maskH.toDouble() / padSide
+                val probabilityToFrameMatrix = Mat(2, 3, CvType.CV_64FC1)
+                probabilityToFrameMatrix.put(
+                    0,
+                    0,
+                    scaleX,
+                    0.0,
+                    scaleX * (xOffset + 0.5) - 0.5,
+                    0.0,
+                    scaleY,
+                    scaleY * (yOffset + 0.5) - 0.5,
+                )
+
                 fun probabilityToFrame(probability: Mat): Mat {
-                    val padded = Mat()
+                    val output = Mat()
                     try {
-                        Imgproc.resize(
+                        Imgproc.warpAffine(
                             probability,
-                            padded,
-                            Size(padSide.toDouble(), padSide.toDouble()),
+                            output,
+                            probabilityToFrameMatrix,
+                            Size(frameW.toDouble(), frameH.toDouble()),
+                            Imgproc.INTER_LINEAR or Imgproc.WARP_INVERSE_MAP,
+                            Core.BORDER_CONSTANT,
+                            Scalar(0.0),
                         )
-                        return padded.submat(Rect(xOffset, yOffset, frameW, frameH))
-                    } finally {
-                        padded.release()
+                        return output
+                    } catch (e: Throwable) {
+                        output.release()
+                        throw e
                     }
                 }
 
@@ -471,6 +491,7 @@ class VideoActivity : AppCompatActivity() {
                 } finally {
                     pending.forEach { it.bgrWork.release() }
                     segMasks.clear()
+                    probabilityToFrameMatrix.release()
                     predictionWriter.close()
                 }
 
