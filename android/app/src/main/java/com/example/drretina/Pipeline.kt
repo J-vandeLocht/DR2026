@@ -138,6 +138,13 @@ class Pipeline(private val context: Context) {
         }
     }
 
+    fun segProbModelInput(bgr: Mat): Mat {
+        require(bgr.rows() == segSize && bgr.cols() == segSize) {
+            "seg input must be ${segSize}x${segSize}, got ${bgr.cols()}x${bgr.rows()}"
+        }
+        return segProbSquare(bgr)
+    }
+
     private fun segProbSquare(sq: Mat): Mat {
         val logits = runOnnx(segSession, bgrToOnnxTensor(sq, segSize))
         val probMat = Mat(segSize, segSize, CvType.CV_32FC1)

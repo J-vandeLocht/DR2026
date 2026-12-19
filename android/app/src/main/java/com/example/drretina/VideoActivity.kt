@@ -17,12 +17,8 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
-import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
-import org.opencv.core.Scalar
-import org.opencv.core.Size
-import org.opencv.imgproc.Imgproc
 import java.io.File
 import kotlin.math.roundToInt
 
@@ -233,16 +229,30 @@ class VideoActivity : AppCompatActivity() {
                     "track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} " +
                         "durationUs=${vinfo.durationUs}"
                 )
-                val decodeW = vinfo.width / 2
-                val decodeH = vinfo.height / 2
-                require(decodeW > 0 && decodeH > 0) { "video dimensions are too small" }
-                val frameW = if (rotation % 180 != 0) decodeH else decodeW
-                val frameH = if (rotation % 180 != 0) decodeW else decodeH
-                val padSide = maxOf(frameW, frameH)
-                val xOffset = (padSide - frameW) / 2
-                val yOffset = (padSide - frameH) / 2
+                val analysis = VideoGeometry.analysis(
+                    vinfo.width, vinfo.height, rotation, MODEL_INPUT
+                )
+                val decodeW = analysis.decodeW
+                val decodeH = analysis.decodeH
+                val frameW = analysis.frameW
+                val frameH = analysis.frameH
+                val padSide = analysis.padSide
+                val xOffset = analysis.xOffset
+                val yOffset = analysis.yOffset
                 val maskW = pipeline.segSize
                 val maskH = pipeline.segSize
+                require(padSide == maskW && padSide == maskH)
+
+                val playbackDecodeW = vinfo.width / 2
+                val playbackDecodeH = vinfo.height / 2
+                require(playbackDecodeW > 0 && playbackDecodeH > 0)
+                val playbackFrameW =
+                    if (rotation % 180 != 0) playbackDecodeH else playbackDecodeW
+                val playbackFrameH =
+                    if (rotation % 180 != 0) playbackDecodeW else playbackDecodeH
+                val playbackPadSide = maxOf(playbackFrameW, playbackFrameH)
+                val playbackXOffset = (playbackPadSide - playbackFrameW) / 2
+                val playbackYOffset = (playbackPadSide - playbackFrameH) / 2
                 val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
                 val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
                 val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
@@ -250,8 +260,10 @@ class VideoActivity : AppCompatActivity() {
                 val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
                 val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
                 AppLog.log(
-                    "params: decode=${decodeW}x${decodeH} frame=${frameW}x${frameH} " +
-                        "padded=${padSide}x${padSide} offset=$xOffset,$yOffset " +
+                    "params: analysisDecode=${decodeW}x${decodeH} " +
+                        "analysisFrame=${frameW}x${frameH} padded=${padSide}x${padSide} " +
+                        "offset=$xOffset,$yOffset playbackDecode=${playbackDecodeW}x${playbackDecodeH} " +
+                        "playbackPadded=${playbackPadSide}x${playbackPadSide} " +
                         "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep " +
                         "(~${fps / segStep}fps, expectedSeg=$nSeg) step=$step " +
                         "(~${fps / step}fps, expectedCls=$nFrames)"
@@ -267,40 +279,7 @@ class VideoActivity : AppCompatActivity() {
                 var clsCount = 0
 
                 fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
-                    ellipse?.normalizedToPadded(padSide, xOffset, yOffset)
-
-                val scaleX = maskW.toDouble() / padSide
-                val scaleY = maskH.toDouble() / padSide
-                val probabilityToFrameMatrix = Mat(2, 3, CvType.CV_64FC1)
-                probabilityToFrameMatrix.put(
-                    0,
-                    0,
-                    scaleX,
-                    0.0,
-                    scaleX * (xOffset + 0.5) - 0.5,
-                    0.0,
-                    scaleY,
-                    scaleY * (yOffset + 0.5) - 0.5,
-                )
-
-                fun probabilityToFrame(probability: Mat): Mat {
-                    val output = Mat()
-                    try {
-                        Imgproc.warpAffine(
-                            probability,
-                            output,
-                            probabilityToFrameMatrix,
-                            Size(frameW.toDouble(), frameH.toDouble()),
-                            Imgproc.INTER_LINEAR or Imgproc.WARP_INVERSE_MAP,
-                            Core.BORDER_CONSTANT,
-                            Scalar(0.0),
-                        )
-                        return output
-                    } catch (e: Throwable) {
-                        output.release()
-                        throw e
-                    }
-                }
+                    ellipse?.normalized(padSide, padSide)
 
                 fun processCls(frame: PendingFrame) {
                     val idx = frame.index
@@ -315,17 +294,12 @@ class VideoActivity : AppCompatActivity() {
                     acc("mask interp @${maskW}x${maskH}", sums, counts, t)
 
                     t = System.nanoTime()
-                    val nativeMat = Mat(maskH, maskW, CvType.CV_32FC1)
-                    val probMat = try {
-                        nativeMat.put(0, 0, interp)
-                        probabilityToFrame(nativeMat)
-                    } finally {
-                        nativeMat.release()
-                    }
+                    val probabilityMat = Mat(maskH, maskW, CvType.CV_32FC1)
                     val prediction = try {
-                        pipeline.lensPredictionFromProb(probMat)
+                        probabilityMat.put(0, 0, interp)
+                        pipeline.lensPredictionFromProb(probabilityMat)
                     } finally {
-                        probMat.release()
+                        probabilityMat.release()
                     }
                     val mask = prediction.mask
                     acc("lens fit (CC+ellipse) per frame", sums, counts, t)
@@ -356,8 +330,8 @@ class VideoActivity : AppCompatActivity() {
                         }
                         val normalizedCrop = if (hasLens) {
                             NormalizedCrop(
-                                (geometry!!.centerX + xOffset) / padSide,
-                                (geometry.centerY + yOffset) / padSide,
+                                geometry!!.centerX / padSide,
+                                geometry.centerY / padSide,
                                 geometry.size.toDouble() / padSide,
                             )
                         } else {
@@ -410,6 +384,7 @@ class VideoActivity : AppCompatActivity() {
                         decodeW,
                         decodeH,
                         frameFilter = { _, idx -> idx % segStep == 0L || idx % step == 0L },
+                        squarePadding = true,
                         shouldCancel = { destroyed },
                     ) { raw, ptsUs, idx ->
                         val isSeg = idx % segStep == 0L
@@ -420,26 +395,19 @@ class VideoActivity : AppCompatActivity() {
                         try {
                             rotated = orient(raw, rotation)
                             work = pipeline.bitmapToBgr(rotated)
+                            require(work.rows() == padSide && work.cols() == padSide) {
+                                "Analysis decoder must return ${padSide}x${padSide} frames"
+                            }
 
                             if (isSeg) {
                                 val k = (idx / segStep).toInt()
                                 var t = System.nanoTime()
-                                val native = pipeline.segProbNative(work)
-                                val frameProb = native.probability
-                                acc("seg @${pipeline.segSize} (pad+ONNX)", sums, counts, t)
+                                val frameProb = pipeline.segProbModelInput(work)
+                                acc("seg @${pipeline.segSize} (ONNX)", sums, counts, t)
                                 t = System.nanoTime()
                                 try {
-                                    require(
-                                        native.side == padSide && native.xOff == xOffset &&
-                                            native.yOff == yOffset
-                                    )
                                     if (!isCls) {
-                                        val workProb = probabilityToFrame(frameProb)
-                                        val ellipse = try {
-                                            pipeline.ellipseParamsFromProb(workProb)
-                                        } finally {
-                                            workProb.release()
-                                        }
+                                        val ellipse = pipeline.ellipseParamsFromProb(frameProb)
                                         predictionWriter.writeSeg(
                                             SegPrediction(idx, ptsUs, normalizeEllipse(ellipse))
                                         )
@@ -491,7 +459,6 @@ class VideoActivity : AppCompatActivity() {
                 } finally {
                     pending.forEach { it.bgrWork.release() }
                     segMasks.clear()
-                    probabilityToFrameMatrix.release()
                     predictionWriter.close()
                 }
 
@@ -540,13 +507,13 @@ class VideoActivity : AppCompatActivity() {
                     step,
                     segStep,
                     rotation,
-                    decodeW,
-                    decodeH,
-                    frameW,
-                    frameH,
-                    padSide,
-                    xOffset,
-                    yOffset,
+                    playbackDecodeW,
+                    playbackDecodeH,
+                    playbackFrameW,
+                    playbackFrameH,
+                    playbackPadSide,
+                    playbackXOffset,
+                    playbackYOffset,
                     summary,
                     thresholdSel,
                 )

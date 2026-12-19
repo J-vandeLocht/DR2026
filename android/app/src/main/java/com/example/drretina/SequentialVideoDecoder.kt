@@ -12,6 +12,7 @@ import org.opencv.android.Utils
 import org.opencv.core.CvType
 import org.opencv.core.Mat
 import org.opencv.core.Rect
+import org.opencv.core.Scalar
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 
@@ -73,6 +74,7 @@ class SequentialVideoDecoder(
         outWidth: Int,
         outHeight: Int,
         frameFilter: (ptsUs: Long, index: Long) -> Boolean = { _, _ -> true },
+        squarePadding: Boolean = false,
         shouldCancel: () -> Boolean = { false },
         onFrame: (frame: Bitmap, ptsUs: Long, index: Long) -> Unit,
     ): DecodeResult {
@@ -143,7 +145,9 @@ class SequentialVideoDecoder(
                             val image = dec.getOutputImage(outIdx)
                             try {
                                 if (image != null) {
-                                    pendingBitmap = yuvImageToBitmap(image, outWidth, outHeight)
+                                    pendingBitmap = yuvImageToBitmap(
+                                        image, outWidth, outHeight, squarePadding
+                                    )
                                 } else {
                                     throw IllegalStateException(
                                         "decoder returned a null image at outIdx=$outIdx pts=$pendingPtsUs"
@@ -184,7 +188,12 @@ class SequentialVideoDecoder(
         }
     }
 
-    private fun yuvImageToBitmap(image: Image, outW: Int, outH: Int): Bitmap {
+    private fun yuvImageToBitmap(
+        image: Image,
+        outW: Int,
+        outH: Int,
+        squarePadding: Boolean,
+    ): Bitmap {
         if (image.format != ImageFormat.YUV_420_888) {
             throw IllegalStateException("unsupported decoder image format: ${image.format}")
         }
@@ -247,7 +256,34 @@ class SequentialVideoDecoder(
 
             val cropped = rgba.submat(Rect(crop.left, crop.top, crop.width(), crop.height()))
             val scaled = Mat()
+            val padded = Mat()
             try {
+                if (squarePadding) {
+                    val content = VideoGeometry.fitInside(
+                        cropped.cols(), cropped.rows(), outW, outH
+                    )
+                    Imgproc.resize(
+                        cropped,
+                        scaled,
+                        Size(content.width.toDouble(), content.height.toDouble()),
+                        0.0,
+                        0.0,
+                        Imgproc.INTER_AREA,
+                    )
+                    padded.create(outH, outW, scaled.type())
+                    padded.setTo(Scalar(0.0, 0.0, 0.0, 255.0))
+                    val roi = padded.submat(
+                        Rect(content.xOffset, content.yOffset, content.width, content.height)
+                    )
+                    try {
+                        scaled.copyTo(roi)
+                    } finally {
+                        roi.release()
+                    }
+                    val bitmap = Bitmap.createBitmap(outW, outH, Bitmap.Config.ARGB_8888)
+                    Utils.matToBitmap(padded, bitmap)
+                    return bitmap
+                }
                 Imgproc.resize(
                     cropped, scaled, Size(outW.toDouble(), outH.toDouble()),
                     0.0, 0.0, Imgproc.INTER_AREA
@@ -257,6 +293,7 @@ class SequentialVideoDecoder(
                 return bitmap
             } finally {
                 scaled.release()
+                padded.release()
                 cropped.release()
             }
         } finally {

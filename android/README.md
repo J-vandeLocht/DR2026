@@ -9,10 +9,13 @@ It runs the two chosen fold-0 models fully on the phone (no server, no internet)
   → largest connected component → ellipse fit → square retina crop
 - **cls** `cls_b0_128` (EfficientNet-B0 @ 128×128 + CLAHE): informative-frame probability
 
-The app mirrors the server pipeline exactly (`preproc_experiments/crops.py`,
-`preproc_experiments/transforms.py`, `preproc_experiments/masks.py`,
-`informative_frames/crop_frames.py`) — same pad-to-square, resize, ImageNet
-normalization, 0.5 threshold, CC + `fitEllipse`, square crop, CLAHE.
+The app follows the server pipeline's processing stages
+(`preproc_experiments/crops.py`, `preproc_experiments/transforms.py`,
+`preproc_experiments/masks.py`, `informative_frames/crop_frames.py`): pad-to-square,
+resize, ImageNet normalization, 0.5 mask threshold, CC + `fitEllipse`, square crop,
+and CLAHE. All application-level analysis is deliberately performed at **128×128**;
+only playback uses larger images. Ellipse/crop geometry and cls scores can therefore
+differ from native-resolution reference post-processing.
 
 Runtime: **ONNX Runtime Android** (`com.microsoft.onnxruntime:onnxruntime-android` in
 `gradle/libs.versions.toml`), models as `.onnx` in `app/src/main/assets/`. ONNX rather
@@ -101,12 +104,13 @@ directory from a freshly pulled clone (see Step 1).
    - *Single video*: tap **"Pick video"** → choose an mp4. Processing has two passes. The
      analysis pass decodes the clip once, runs seg at 5 fps and crop + cls at 15 fps by default,
      and writes `predictions.csv`. The playback pass reads that CSV and decodes the MP4 again.
-     Every full frame is centered inside a black square with side `max(width, height)` before
-     the **128×128** seg input is made; this matches `informative_frames/crop_frames.py` rather
-     than center-cropping the image. Mask interpolation also happens at **128×128**. Lens/cls
-     geometry is mapped back through the padding offsets, and crops use a square black
-     `crop_and_pad` canvas so their contents are not stretched. Three synchronized views show
-     the padded square original + ellipse overlay, square lens crops, and informative lens
+     For analysis, the decoder scales the frame content into a **128×128 black-padded square**
+     and the app then applies the video rotation metadata. For example, an unrotated 1920×1080
+     frame has 128×72 content at offset `(0, 28)`; a 90° rotation produces 72×128 content at
+     `(28, 0)`. Seg, mask interpolation, connected components, ellipse fitting, crop geometry,
+     and cls cropping all use this 128×128 square. No native-resolution OpenCV analysis frame,
+     probability-mask warp, or half-resolution mask buffer is created. Three synchronized views
+     show the padded square original + ellipse overlay, square lens crops, and informative lens
      crops. **Replay** reads the predictions and decodes the video again. The selected seg/cls
      fps applies to the entire video; there is no duration-based frame cap.
 
@@ -122,20 +126,21 @@ angle. Cls rows additionally store the normalized square-crop center and size, p
 probability. Coordinates are normalized to the black-padded square, so they can be reconstructed
 at any playback size. No probability-mask images or original/lens JPEGs are saved.
 
-Only the current and previous native **128×128** probability masks are retained during analysis.
-For lens/cls, one inverse affine warp maps the interpolated map directly to the native frame through
-the padding offsets, avoiding a full padded float matrix while preserving the reference geometry.
-A component too small to fit an ellipse is treated as no lens with score 0, because playback stores
-ellipse geometry rather than fallback mask images. A decoding or processing error aborts the run
-instead of silently producing a shortened or re-timed result.
+Only the current and previous **128×128** probability masks are retained during analysis.
+Pending BGR frames, interpolated probabilities, fitted masks, crop geometry, and cls inputs all
+stay at that resolution. Codec-internal YUV images can retain their coded size, but the decoder
+returns an already scaled and padded 128×128 Bitmap to the analysis callback. A component too
+small to fit an ellipse is treated as no lens with score 0, because playback stores ellipse
+geometry rather than fallback mask images. A decoding or processing error aborts the run instead
+of silently producing a shortened or re-timed result.
 
 Playback reads the CSV and decodes the original MP4 again. The first view is a **512×512** black
-padded square with the interpolated ellipse overlay. The second reconstructs the lens mask and
-places the crop inside a **512×512** square black canvas at cls samples; the crop itself is not
-stretched to fit. The third holds the latest informative crop between informative samples. Playback
-uses Android Canvas for padding, ellipse drawing, clipping, cropping, and scaling rather than
-allocating full-frame OpenCV matrices. Rendering runs on a background decoder thread, while only
-view updates run on the UI thread.
+padded square with the interpolated ellipse overlay. The second clips the larger source frame to
+the saved ellipse and places the crop inside a **512×512** square black canvas at cls samples; the
+crop itself is not stretched to fit. The third holds the latest informative crop between informative
+samples. Playback uses Android Canvas for padding, ellipse drawing, clipping, cropping, and
+scaling rather than allocating full-frame OpenCV matrices. Rendering runs on a background decoder
+thread, while only view updates run on the UI thread.
 
 After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
 another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces
@@ -153,14 +158,16 @@ At 30 fps with the default settings, `segStep=6` and `step=2`. Analysis decodes 
 second and converts only the 15 fps seg/cls union. Playback then performs a second, full-rate decode
 so the padded original can be shown at 30 fps; cls crops are reconstructed only at the 15 fps cls
 samples. At most two cls frames wait for the next seg mask with these settings. Pending frames hold
-full rotated-frame OpenCV mats, not square-cropped mats or JPEGs.
+128×128 padded BGR mats, not native-resolution frames or JPEGs.
 
-The native 128×128 mask window removes the former working→half-working→working resize round trip.
-For lens/cls, a direct inverse affine warp replaces allocation and cropping of a full padded float
-matrix. On smooth synthetic masks this retained about 99.95% mask IoU with mean probability
-differences around 0.0002–0.0003; independent per-pixel noise is less stable near the 0.5 threshold.
-This follows the reference Python geometry, but older Android logs that used center cropping and a
-half-working-resolution buffer are not directly comparable.
+The analysis decoder returns square 128×128 Bitmaps directly, and seg consumes those model-size
+frames without another padding copy. This removes the former native-resolution BGR/padded mats,
+working→half-working→working mask resizes, and probability-to-frame affine warps from application
+analysis. Only the codec's internal coded image and its temporary YUV/RGBA conversion are larger;
+all saved predictions and all subsequent analysis arrays are based on 128×128. Playback alone
+uses larger decode geometry for 512×512 visualization. Consequently, compare repeated Android
+runs with each other: older native-analysis logs and server reference cls scores are not expected
+to match pixel-for-pixel.
 
 The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
 NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes
