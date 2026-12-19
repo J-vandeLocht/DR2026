@@ -15,8 +15,8 @@ import androidx.core.content.ContextCompat
 import org.opencv.core.Core
 
 /**
- * Single-frame page: pick a photo -> seg (unet_b1_768) -> largest-CC + ellipse lens
- * mask -> square lens crop -> cls (cls_b0_256 + CLAHE) -> informative probability.
+ * Single-frame page: pick a photo -> seg (seg_fold_0.onnx) -> largest-CC + ellipse lens
+ * mask -> square lens crop -> cls (cls_fold_0.onnx + CLAHE) -> informative probability.
  * All model/image code lives in [Pipeline]; this class only wires UI + timings.
  */
 class FrameActivity : AppCompatActivity() {
@@ -53,6 +53,7 @@ class FrameActivity : AppCompatActivity() {
         try {
             pipeline = Pipeline(this)
             pipeline.loadModels()
+            pipeline.forceInputSize(128) // models are size-agnostic; always run at 128x128
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
         } catch (e: Exception) {
@@ -65,6 +66,7 @@ class FrameActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         if (::pipeline.isInitialized) pipeline.close()
+        AppLog.close()
         super.onDestroy()
     }
 
@@ -78,6 +80,8 @@ class FrameActivity : AppCompatActivity() {
         Thread {
             val timings = mutableListOf<Pair<String, Long>>()
             val wall0 = System.nanoTime()
+            val logPath = AppLog.start(this, "frame")
+            AppLog.log("uri=$uri")
             try {
                 val bitmap = timed("decode image", timings) {
                     BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
@@ -130,9 +134,13 @@ class FrameActivity : AppCompatActivity() {
                         ContextCompat.getColor(this, if (clsProb >= 0.5f) R.color.good else R.color.bad)
                     )
                     txtTimings.text = timings.joinToString("\n") { "${it.first}:  ${it.second} ms" } +
-                        "\ntotal:  $wallMs ms"
+                        "\ntotal:  $wallMs ms" +
+                        "\nlog: $logPath"
                 }
+                AppLog.log("done in ${wallMs} ms, cls=$clsProb, timings=" +
+                    timings.joinToString(", ") { "${it.first}=${it.second}ms" })
             } catch (e: Exception) {
+                AppLog.error("frame pipeline failed", e)
                 runOnUiThread {
                     setBusy(false)
                     txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))

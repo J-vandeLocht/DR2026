@@ -39,7 +39,7 @@ dependencies {
     // UI only (no Compose): AppCompat + Material components for the toolbar/button/cards
     implementation("androidx.appcompat:appcompat:1.7.0")
     implementation("com.google.android.material:material:1.12.0")
-    // ONNX Runtime for Android (loads the .onnx models exported by monai_preproc.export_mobile)
+    // ONNX Runtime for Android (loads the .onnx models exported by preproc_experiments.export_mobile)
     implementation("com.microsoft.onnxruntime:onnxruntime-android:1.20.0")
     // Official OpenCV Android AAR (classes + native libs per ABI incl. x86_64 emulators):
     // resize / color conversion / connected components / CLAHE. 4.14.0 = latest 4.x on

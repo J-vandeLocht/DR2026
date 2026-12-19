@@ -5,14 +5,17 @@ directly, no "New Project", no file copying.
 
 It runs the two chosen fold-0 models fully on the phone (no server, no internet):
 
-- **seg** `unet_b1_768` (FlexibleUNet / EfficientNet-B1 @ 768×768): fundus mask
+- **seg** `unetpp_b0_128` (UNet++ / EfficientNet-B0 @ 128×128): fundus mask
   → largest connected component → ellipse fit → square retina crop
-- **cls** `cls_b0_256` (EfficientNet-B0 @ 256×256 + CLAHE): informative-frame probability
+- **cls** `cls_b0_128` (EfficientNet-B0 @ 128×128 + CLAHE): informative-frame probability
 
-The app mirrors the server pipeline exactly (`monai_preproc/crop_inf.py`,
-`monai_preproc/transforms.py`, `monai_preproc/eval_cc.py`,
-`informative_frames/crop_frames.py`) — same pad-to-square, resize, ImageNet
-normalization, 0.5 threshold, CC + `fitEllipse`, square crop, CLAHE.
+The app follows the server pipeline's processing stages
+(`preproc_experiments/crops.py`, `preproc_experiments/transforms.py`,
+`preproc_experiments/masks.py`, `informative_frames/crop_frames.py`): pad-to-square,
+resize, ImageNet normalization, 0.5 mask threshold, CC + `fitEllipse`, square crop,
+and CLAHE. All application-level analysis is deliberately performed at **128×128**;
+only playback uses larger images. Ellipse/crop geometry and cls scores can therefore
+differ from native-resolution reference post-processing.
 
 Runtime: **ONNX Runtime Android** (`com.microsoft.onnxruntime:onnxruntime-android` in
 `gradle/libs.versions.toml`), models as `.onnx` in `app/src/main/assets/`. ONNX rather
@@ -22,12 +25,12 @@ the exported `.ptl` comes from a newer torch — `.onnx` has no such version cou
 ## Step 0 — export the models on the server (repo root, `job_new` env)
 
 ```bash
-git checkout vibe/android-export-1ebe19 && git pull
+git checkout vibe/monai-5400d8 && git pull
 pip install onnx onnxruntime   # once
-python -u -m monai_preproc.export_mobile --stage seg --backend onnx \
-  --checkpoint results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.pth --fold 0 --parity 8
-python -u -m monai_preproc.export_mobile --stage cls --backend onnx \
-  --checkpoint results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.pth --fold 0 --parity 8
+python -u -m preproc_experiments.export_mobile --stage seg --backend onnx \
+  --checkpoint preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.pth --fold 0 --parity 8
+python -u -m preproc_experiments.export_mobile --stage cls --backend onnx \
+  --checkpoint preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.pth --fold 0 --parity 8
 ```
 
 This writes `seg_fold_0.onnx` (~32 MB) and `cls_fold_0.onnx` (~16 MB) next to the
@@ -40,21 +43,21 @@ Terminal on your PC (not the server):
 
 ```bash
 git clone https://github.com/J-vandeLocht/DR2026.git   # skip if you already have a clone
-cd DR2026 && git checkout vibe/android-export-1ebe19 && git pull
+cd DR2026 && git checkout vibe/monai-5400d8 && git pull
 
 # fetch the two models from the server into the project's assets (gitignored):
 mkdir -p android/app/src/main/assets
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx android/app/src/main/assets/
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx android/app/src/main/assets/
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android/app/src/main/assets/
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android/app/src/main/assets/
 ```
 
 Windows PowerShell equivalent:
 
 ```powershell
-cd $HOME\DR2026; git checkout vibe/android-export-1ebe19; git pull
+cd $HOME\DR2026; git checkout vibe/monai-5400d8; git pull
 New-Item -ItemType Directory -Force android\app\src\main\assets
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_full5/models/unet_b1_768/seg/seg_fold_0.onnx android\app\src\main\assets\
-scp s6jovand@login-01:~/job/DR2026/results/monai_sweep_cls/models/cls_b0_256/cls/cls_fold_0.onnx android\app\src\main\assets\
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android\app\src\main\assets\
+scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android\app\src\main\assets\
 ```
 
 Android Studio:
@@ -98,15 +101,99 @@ directory from a freshly pulled clone (see Step 1).
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
      the ellipse lens mask overlay, the lens crop, on-device timings, and the
      informative-frame probability.
-   - *Single video*: tap **"Pick video"** → choose an mp4. The whole clip is processed in
-     **two sweeps with `MediaMetadataRetriever`** (the framework decodes and color-converts
-     the frames — no manual native buffer handling): phase 1 runs seg once per second,
-     phase 2 processes every 2nd frame (15 fps at 30 fps native) with a forward-interpolated
-     **ellipse lens crop** + cls. `METADATA_KEY_VIDEO_ROTATION` is applied via
-     `Matrix.postRotate` so portrait videos (coded landscape) show upright. Three synced
-     videos play in **real time at the original fps** (each processed frame is held for
-     2 ticks): original + mask overlay, lens-cropped, informative-only lens crops.
-     **Replay** re-plays the result. Long videos are capped at 900 processed frames.
+   - *Single video*: tap **"Pick video"** → choose an mp4. Processing has two passes. The
+     analysis pass decodes the clip once, runs seg at 5 fps and crop + cls at 15 fps by default,
+     and writes `predictions.csv`. The playback pass reads that CSV and decodes the MP4 again.
+     For analysis, the decoder scales the frame content into a **128×128 black-padded square**
+     and the app then applies the video rotation metadata. For example, an unrotated 1920×1080
+     frame has 128×72 content at offset `(0, 28)`; a 90° rotation produces 72×128 content at
+     `(28, 0)`. Seg, mask interpolation, connected components, ellipse fitting, crop geometry,
+     and cls cropping all use this 128×128 square. No native-resolution OpenCV analysis frame,
+     probability-mask warp, or half-resolution mask buffer is created. Three synchronized views
+     show the padded square original + ellipse overlay, square lens crops, and informative lens
+     crops. **Replay** reads the predictions and decodes the video again. The selected seg/cls
+     fps applies to the entire video; there is no duration-based frame cap.
+
+### Predictions and playback reuse
+
+Before processing, three parameters are selectable: seg fps, cls fps, and informative-frame
+confidence threshold (0.05–0.95, default 0.50). A frame is informative when
+`clsProbability >= threshold`.
+
+The analysis pass writes `predictions.csv` in the current run's app-cache directory. Seg rows store
+the frame index, presentation timestamp, and normalized ellipse center, full axis lengths, and
+angle. Cls rows additionally store the normalized square-crop center and size, plus the cls
+probability. Coordinates are normalized to the black-padded square, so they can be reconstructed
+at any playback size. No probability-mask images or original/lens JPEGs are saved.
+
+Only the current and previous **128×128** probability masks are retained during analysis.
+Pending BGR frames, interpolated probabilities, fitted masks, crop geometry, and cls inputs all
+stay at that resolution. Codec-internal YUV images can retain their coded size, but the decoder
+returns an already scaled and padded 128×128 Bitmap to the analysis callback. A component too
+small to fit an ellipse is treated as no lens with score 0, because playback stores ellipse
+geometry rather than fallback mask images. A decoding or processing error aborts the run instead
+of silently producing a shortened or re-timed result.
+
+Playback reads the CSV and decodes the original MP4 again. The first view is a **512×512** black
+padded square with the interpolated ellipse overlay. The second clips the larger source frame to
+the saved ellipse and places the crop inside a **512×512** square black canvas at cls samples; the
+crop itself is not stretched to fit. The third holds the latest informative crop between informative
+samples. Playback uses Android Canvas for padding, ellipse drawing, clipping, cropping, and
+scaling rather than allocating full-frame OpenCV matrices. Rendering runs on a background decoder
+thread, while only view updates run on the UI thread.
+
+After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
+another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces
+the predictions. The cache lasts for the current activity and is deleted when a new video is
+processed or the activity is destroyed; the app does not export an MP4 or persist predictions
+across app restarts.
+
+There is no long-video sample cap. Analysis work, pending-frame memory, CSV size, and playback work
+grow with duration and the selected fps, but there is no linear JPEG-frame cache. Only the
+probability-mask window is constant-size.
+
+## Performance design and benchmark logs
+
+At 30 fps with the default settings, `segStep=6` and `step=2`. Analysis decodes 30 frames per
+second and converts only the 15 fps seg/cls union. Playback then performs a second, full-rate decode
+so the padded original can be shown at 30 fps; cls crops are reconstructed only at the 15 fps cls
+samples. At most two cls frames wait for the next seg mask with these settings. Pending frames hold
+128×128 padded BGR mats, not native-resolution frames or JPEGs.
+
+The analysis decoder returns square 128×128 Bitmaps directly, and seg consumes those model-size
+frames without another padding copy. This removes the former native-resolution BGR/padded mats,
+working→half-working→working mask resizes, and probability-to-frame affine warps from application
+analysis. Only the codec's internal coded image and its temporary YUV/RGBA conversion are larger;
+all saved predictions and all subsequent analysis arrays are based on 128×128. Playback alone
+uses larger decode geometry for 512×512 visualization. Consequently, compare repeated Android
+runs with each other: older native-analysis logs and server reference cls scores are not expected
+to match pixel-for-pixel.
+
+The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
+NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes
+the previous V-before-U/NV12 and BGR/RGB mismatch, so updated predictions can differ from the old
+color-distorted phone input and should be checked against the server pipeline.
+
+For an S23 before/after comparison, use the same video, model assets, and fps settings. Do one
+warm-up run, then run at least three times and keep the logs from `Download/DRRetina/`. The summary
+reports total wall time and mean milliseconds per invocation for:
+
+- `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
+- `YUV->RGBA + scale`: conversion only, averaged over converted frames;
+- `seg @128` and `cls @128`: preprocessing + ONNX for each model invocation;
+- mask interpolation, ellipse fitting, lens cropping/cls, and predictions CSV writing separately.
+
+Model loading and the later playback pass are excluded from `analysis total`. Decoder callback
+work is excluded from both decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
+and converted frame counts, actual and metadata-estimated sample counts, fps, and frame steps.
+Any decoding or processing error aborts the run and is logged with its frame index.
+
+Within each model call, ImageNet normalization uses a 256-entry lookup per channel with identical
+float32 values, the CLAHE instance is reused, mask bounds use native `boundingRect`, and temporary
+OpenCV/ONNX resources are released promptly. These changes reduce allocation and native-memory
+pressure without changing the model computation.
+
+These optimizations introduce no quantization, model replacement, or input-resolution change.
 
 ## Troubleshooting
 
@@ -135,9 +222,10 @@ directory from a freshly pulled clone (see Step 1).
 
 ## Notes / later improvements
 
-- Both models run on CPU (XNNPACK) — expect roughly a second for seg @768 on a mid-range
-  phone. Later: NNAPI delegate (`OrtSession.SessionOptions().addNnapi()`) or an
-  int8-quantized `.onnx` to speed this up several-fold.
+- Video decoding uses the S23's hardware MediaCodec decoder. Both models and OpenCV processing run
+  on CPU (XNNPACK/native CPU code) at 128×128; the Adreno GPU and Hexagon DSP/NPU are not used for
+  model inference. NNAPI or Qualcomm QNN are possible future experiments, but need separate
+  accuracy and latency comparisons on the target phone.
 - Prototype uses the fold-0 checkpoints; a release model should be retrained on all data.
 - Camera capture instead of gallery pick needs CAMERA permission + FileProvider —
   deliberately left out of this minimal version.
