@@ -73,6 +73,7 @@ class SequentialVideoDecoder(
         outWidth: Int,
         outHeight: Int,
         frameFilter: (ptsUs: Long, index: Long) -> Boolean = { _, _ -> true },
+        shouldCancel: () -> Boolean = { false },
         onFrame: (frame: Bitmap, ptsUs: Long, index: Long) -> Unit,
     ): DecodeResult {
         val extractor = MediaExtractor()
@@ -102,6 +103,7 @@ class SequentialVideoDecoder(
             var inputDone = false
             var outputDone = false
             while (!outputDone) {
+                if (shouldCancel()) throw InterruptedException("video decoding cancelled")
                 val iterationStart = System.nanoTime()
                 var frameConversionNs = 0L
                 var pendingBitmap: Bitmap? = null

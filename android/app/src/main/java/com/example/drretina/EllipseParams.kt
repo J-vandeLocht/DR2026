@@ -22,4 +22,26 @@ data class EllipseParams(
             angle,
         )
     }
+
+    fun normalizedToPadded(padSide: Int, xOffset: Int, yOffset: Int): EllipseParams {
+        require(padSide > 0)
+        return EllipseParams(
+            (centerX + xOffset) / padSide,
+            (centerY + yOffset) / padSide,
+            width / padSide,
+            height / padSide,
+            angle,
+        )
+    }
+
+    fun toNative(padSide: Int, xOffset: Int, yOffset: Int): EllipseParams {
+        require(padSide > 0)
+        return EllipseParams(
+            centerX * padSide - xOffset,
+            centerY * padSide - yOffset,
+            width * padSide,
+            height * padSide,
+            angle,
+        )
+    }
 }

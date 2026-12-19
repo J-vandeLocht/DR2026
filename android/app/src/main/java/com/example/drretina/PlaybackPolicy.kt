@@ -48,18 +48,4 @@ internal object PlaybackPolicy {
             first.angle + f * angleDelta,
         )
     }
-
-    fun overlayEllipse(ellipse: EllipseParams, frameWidth: Int, frameHeight: Int): EllipseParams {
-        require(frameWidth > 0 && frameHeight > 0)
-        val side = minOf(frameWidth, frameHeight)
-        val xOffset = (frameWidth - side) / 2.0
-        val yOffset = (frameHeight - side) / 2.0
-        return EllipseParams(
-            xOffset + ellipse.centerX * side,
-            yOffset + ellipse.centerY * side,
-            ellipse.width * side,
-            ellipse.height * side,
-            ellipse.angle,
-        )
-    }
 }

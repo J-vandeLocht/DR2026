@@ -106,31 +106,35 @@ class Pipeline(private val context: Context) {
 
     // ---- seg ---------------------------------------------------------------
 
-    /** Full seg forward on a BGR frame -> prob mask (CV_32FC1) at the frame's own h x w. */
-    fun segProbMat(bgr: Mat): Mat {
+    data class NativeSegProbability(
+        val probability: Mat,
+        val yOff: Int,
+        val xOff: Int,
+        val side: Int,
+    )
+
+    fun segProbNative(bgr: Mat): NativeSegProbability {
         val (sq, yOff, xOff, side) = padToSquare(bgr)
-        val probMat = try {
+        val probability = try {
             segProbSquare(sq)
         } finally {
             sq.release()
         }
-        val full = Mat()
-        try {
-            Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
-            return full.submat(Rect(xOff, yOff, bgr.cols(), bgr.rows()))
-        } finally {
-            probMat.release()
-            full.release()
-        }
+        return NativeSegProbability(probability, yOff, xOff, side)
     }
 
-    fun segProbMatNative(bgrSquare: Mat): Mat {
-        require(bgrSquare.rows() == bgrSquare.cols()) { "native seg input must be square" }
-        val (sq, _, _, _) = padToSquare(bgrSquare)
+    /** Full seg forward on a BGR frame -> prob mask (CV_32FC1) at the frame's own h x w. */
+    fun segProbMat(bgr: Mat): Mat {
+        val native = segProbNative(bgr)
+        val full = Mat()
         try {
-            return segProbSquare(sq)
+            Imgproc.resize(
+                native.probability, full, Size(native.side.toDouble(), native.side.toDouble())
+            )
+            return full.submat(Rect(native.xOff, native.yOff, bgr.cols(), bgr.rows()))
         } finally {
-            sq.release()
+            native.probability.release()
+            full.release()
         }
     }
 
@@ -180,29 +184,38 @@ class Pipeline(private val context: Context) {
         }
     }
 
-    /** Square crop around the mask bbox, black padding outside the frame (crop_and_pad). */
-    fun cropFromMask(bgr: Mat, mask: Mat): Mat {
+    data class CropGeometry(val centerX: Double, val centerY: Double, val size: Int)
+
+    fun cropGeometry(mask: Mat): CropGeometry? {
         val nz = MatOfPoint()
-        Core.findNonZero(mask, nz)
-        if (nz.empty()) {
-            nz.release()
-            return Mat.zeros(clsSize, clsSize, CvType.CV_8UC3)
-        }
-        val masked = Mat()
         try {
+            Core.findNonZero(mask, nz)
+            if (nz.empty()) return null
             val bounds = Imgproc.boundingRect(nz)
-            val x1 = bounds.x
-            val y1 = bounds.y
-            val x2e = bounds.x + bounds.width
-            val y2e = bounds.y + bounds.height
-            Core.bitwise_and(bgr, bgr, masked, mask)
-            return cropAndPad(
-                masked, (x1 + x2e) / 2.0, (y1 + y2e) / 2.0,
-                max(x2e - x1, y2e - y1)
+            return CropGeometry(
+                bounds.x + bounds.width / 2.0,
+                bounds.y + bounds.height / 2.0,
+                max(bounds.width, bounds.height),
             )
         } finally {
-            masked.release()
             nz.release()
+        }
+    }
+
+    /** Square crop around the mask bbox, black padding outside the frame (crop_and_pad). */
+    fun cropFromMask(bgr: Mat, mask: Mat): Mat {
+        val geometry = cropGeometry(mask)
+            ?: return Mat.zeros(clsSize, clsSize, CvType.CV_8UC3)
+        return cropFromMask(bgr, mask, geometry)
+    }
+
+    fun cropFromMask(bgr: Mat, mask: Mat, geometry: CropGeometry): Mat {
+        val masked = Mat()
+        try {
+            Core.bitwise_and(bgr, bgr, masked, mask)
+            return cropAndPad(masked, geometry.centerX, geometry.centerY, geometry.size)
+        } finally {
+            masked.release()
         }
     }
 

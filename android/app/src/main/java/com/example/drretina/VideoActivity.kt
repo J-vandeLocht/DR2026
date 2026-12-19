@@ -1,18 +1,15 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ImageView
-import android.widget.ArrayAdapter
-import android.widget.AdapterView
 import android.widget.ProgressBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -20,45 +17,17 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
-import org.opencv.core.Core
 import org.opencv.core.CvType
 import org.opencv.core.Mat
+import org.opencv.core.Rect
 import org.opencv.core.Size
 import org.opencv.imgproc.Imgproc
 import java.io.File
-import java.io.FileOutputStream
 import kotlin.math.roundToInt
 
-/**
- * Single-video page (whole video; seg runs at 5 fps on every segStep-th frame, crop+cls
- * at 15 fps on every step-th frame with the seg mask interpolated 5->15 fps; playback in
- * real time at the original fps by holding each processed frame for step ticks):
- *   top card    : original video + interpolated ellipse overlay (original fps)
- *   middle card : LENS-cropped video (ellipse lens crop per processed frame)
- *   bottom card : informative-only clip (lens crops with cls prob >= selected threshold)
- *
- * Frames come from one SequentialVideoDecoder pass (MediaExtractor + MediaCodec,
- * hardware decoder, buffer-mode output). Only frames needed by seg or cls are converted
- * to Bitmaps; frames used by both stages are converted once and share the same BGR mat.
- *
- * Orientation: MediaCodec decodes in coded orientation, so the KEY_ROTATION metadata is
- * read from MediaMetadataRetriever and re-applied per frame (orient), same appearance as
- * the first, retriever-based version. The original video keeps its native aspect; only
- * the model input frame is center-cropped square.
- *
- * Seg runs every segStep-th frame. A cls frame between two seg frames waits in a short
- * queue until the next mask is available, then uses the same interpolation as the former
- * two-pass implementation: m(t) = (1-a)*p_k + a*p_{k+1}. Only the current and previous
- * native 128x128 probability masks are retained while extraction is running.
- *
- * Normalized ellipse parameters, cls probabilities, and compressed 512 px frames are cached for
- * this activity. Threshold changes rebuild playback without seg, cls, or another video decode;
- * the processing-fps controls are locked until another video is picked.
- */
 class VideoActivity : AppCompatActivity() {
 
     private lateinit var pipeline: Pipeline
-
     private lateinit var btnPickVideo: Button
     private lateinit var btnReplay: Button
     private lateinit var progress: ProgressBar
@@ -71,35 +40,49 @@ class VideoActivity : AppCompatActivity() {
     private lateinit var spinClsFps: Spinner
     private lateinit var spinThreshold: Spinner
 
-    private val handler = Handler(Looper.getMainLooper())
-    private var playRunnable: Runnable? = null
+    @Volatile
     private var playing = false
     private var lastResult: VideoResult? = null
-    private var overlayRenderer: OverlayRenderer? = null
+    private var analysisThread: Thread? = null
+    private var playbackThread: Thread? = null
+    private var playbackRenderer: PlaybackFrameRenderer? = null
+    private var currentCrop: Bitmap? = null
+    private var currentInfo: Bitmap? = null
+    private val playbackLock = Any()
+
+    @Volatile
+    private var playbackGeneration = 0L
+
+    @Volatile
+    private var playbackCancelled = false
+
+    @Volatile
+    private var destroyed = false
 
     @Volatile
     private var annotationDir: File? = null
 
-    /** Everything needed to replay without model inference or another video decode.
-     *  Compressed frames live in the app cache; ellipse parameters and probabilities remain in
-     *  memory. */
     private data class VideoResult(
-        val origDisp: List<File>,
-        val ellipses: List<EllipseParams?>,
-        val lensCrops: List<File>,
-        val clsProbs: List<Float>,
+        val uri: Uri,
+        val predictionsFile: File,
         val fps: Float,
         val step: Int,
         val segStep: Int,
+        val rotation: Int,
+        val decodeW: Int,
+        val decodeH: Int,
+        val frameW: Int,
+        val frameH: Int,
+        val padSide: Int,
+        val xOffset: Int,
+        val yOffset: Int,
         val summary: String,
         val threshold: Float,
-    ) {
-        fun infoIndices(): List<Int> = PlaybackPolicy.informativeIndices(clsProbs, threshold)
-    }
+    )
 
     private data class PendingFrame(
         val index: Long,
-        val origFile: File,
+        val ptsUs: Long,
         val bgrWork: Mat,
     )
 
@@ -124,6 +107,7 @@ class VideoActivity : AppCompatActivity() {
         spinSegFps = findViewById(R.id.spinSegFps)
         spinClsFps = findViewById(R.id.spinClsFps)
         spinThreshold = findViewById(R.id.spinThreshold)
+
         val fpsAdapter = ArrayAdapter.createFromResource(
             this, R.array.fps_options, android.R.layout.simple_spinner_item
         ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
@@ -131,6 +115,7 @@ class VideoActivity : AppCompatActivity() {
         spinClsFps.adapter = fpsAdapter
         spinSegFps.setSelection(DEFAULT_SEG_FPS_INDEX)
         spinClsFps.setSelection(DEFAULT_CLS_FPS_INDEX)
+
         val thresholdAdapter = ArrayAdapter.createFromResource(
             this, R.array.threshold_options, android.R.layout.simple_spinner_item
         ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
@@ -153,14 +138,8 @@ class VideoActivity : AppCompatActivity() {
         }
         btnReplay.isEnabled = false
         btnReplay.setOnClickListener {
-            val r = lastResult
-            if (r != null && !playing) {
-                try {
-                    playVideo(r)
-                } catch (e: Throwable) {
-                    playbackFailed(e)
-                }
-            }
+            val result = lastResult
+            if (result != null && !playing) startPlayback(result)
         }
 
         try {
@@ -177,33 +156,33 @@ class VideoActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        destroyed = true
+        analysisThread?.interrupt()
         stopPlayback()
-        clearAnnotationCache()
-        if (::pipeline.isInitialized) pipeline.close()
+        val worker = analysisThread
+        if (worker != null && worker !== Thread.currentThread()) worker.join(1000)
+        if (worker == null || !worker.isAlive) {
+            clearAnnotationCache()
+            if (::pipeline.isInitialized) pipeline.close()
+        }
         AppLog.close()
         super.onDestroy()
     }
 
-    // ---------------------------------------------------------------- video processing
-
-    private fun acc(label: String, sums: MutableMap<String, Double>, counts: MutableMap<String, Int>, t0nano: Long) {
+    private fun acc(
+        label: String,
+        sums: MutableMap<String, Double>,
+        counts: MutableMap<String, Int>,
+        t0nano: Long,
+    ) {
         sums[label] = (sums[label] ?: 0.0) + (System.nanoTime() - t0nano) / 1_000_000.0
         counts[label] = (counts[label] ?: 0) + 1
     }
 
-    /** Rotate by the video's KEY_ROTATION (MediaCodec decodes in coded orientation; the
-     *  retriever used to apply this for us in the first version). Keeps native aspect. */
     private fun orient(bmp: Bitmap, rotation: Int): Bitmap {
         if (rotation == 0) return bmp
-        val m = Matrix().apply { postRotate(rotation.toFloat()) }
-        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, m, true)
-    }
-
-    /** Center-crop to a square -- applied to the MODEL input frame only, not to the
-     *  displayed original video. */
-    private fun squareCrop(bmp: Bitmap): Bitmap {
-        val side = minOf(bmp.width, bmp.height)
-        return Bitmap.createBitmap(bmp, (bmp.width - side) / 2, (bmp.height - side) / 2, side, side)
+        val matrix = Matrix().apply { postRotate(rotation.toFloat()) }
+        return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
     }
 
     private fun processVideo(uri: Uri) {
@@ -213,56 +192,56 @@ class VideoActivity : AppCompatActivity() {
         stopPlayback()
         lastResult = null
         clearAnnotationCache()
-        runOnUiThread {
-            setBusy(true)
-            txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
-            txtResult.setText(R.string.running)
-            txtTimings.text = ""
-        }
-        Thread {
+        setBusy(true)
+        txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+        txtResult.setText(R.string.running)
+        txtTimings.text = ""
+
+        val worker = Thread {
             val wall0 = System.nanoTime()
             fun elapsedS() = (System.nanoTime() - wall0) / 1_000_000_000
             val logPath = AppLog.start(this, "video")
             AppLog.log("uri=$uri")
-            runOnUiThread { txtTimings.text = getString(R.string.log_writing, logPath) }
+            runOnUiThread {
+                if (!destroyed) txtTimings.text = getString(R.string.log_writing, logPath)
+            }
             try {
-                val dir = File(
-                    File(cacheDir, "video_annotations"), "run_${System.nanoTime()}"
-                )
-                if (!dir.mkdirs()) throw IllegalStateException("could not create $dir")
+                val dir = File(cacheDir, "video_annotations/run_${System.nanoTime()}")
+                if (!dir.mkdirs() && !dir.isDirectory) {
+                    throw IllegalStateException("could not create $dir")
+                }
                 annotationDir = dir
-                AppLog.log("annotation cache: ${dir.absolutePath}")
-                // Metadata only (duration/fps) -- cheap, decodes nothing.
+                AppLog.log("prediction cache: ${dir.absolutePath}")
+
                 val meta = MediaMetadataRetriever()
                 meta.setDataSource(this, uri)
-                val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLong() ?: 0L
+                val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                    ?.toLong() ?: 0L
                 val fps = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
                     ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
-                // MediaCodec decodes in CODED orientation; the retriever applies the rotation
-                // metadata. Re-apply it ourselves (the first, retriever-based version got
-                // rotated frames for free from getFrameAtTime).
-                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
+                    ?.toIntOrNull() ?: 0
                 meta.release()
                 AppLog.log(
                     "metadata: durationMs=$durMs fps=$fps rotation=$rotation segFps=$segFpsSel " +
                         "clsFps=$clsFpsSel threshold=$thresholdSel"
                 )
+
                 val vinfo = SequentialVideoDecoder.probe(this, uri)
-                AppLog.log("track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} durationUs=${vinfo.durationUs}")
-                val fw = vinfo.width    // coded frame dims (e.g. 1920x1080 landscape)
-                val fh = vinfo.height
-                val decodeW = fw / 2    // decoder output size (coded orientation)
-                val decodeH = fh / 2
-                // after rotation + center square crop the working frame is square
-                val workSide = minOf(fw, fh) / 2
-                val workW = workSide
-                val workH = workSide
+                AppLog.log(
+                    "track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} " +
+                        "durationUs=${vinfo.durationUs}"
+                )
+                val decodeW = vinfo.width / 2
+                val decodeH = vinfo.height / 2
+                require(decodeW > 0 && decodeH > 0) { "video dimensions are too small" }
+                val frameW = if (rotation % 180 != 0) decodeH else decodeW
+                val frameH = if (rotation % 180 != 0) decodeW else decodeH
+                val padSide = maxOf(frameW, frameH)
+                val xOffset = (padSide - frameW) / 2
+                val yOffset = (padSide - frameH) / 2
                 val maskW = pipeline.segSize
                 val maskH = pipeline.segSize
-                val rotW = if (rotation % 180 != 0) fh else fw
-                val rotH = if (rotation % 180 != 0) fw else fh
-                val origDispW = PLAYBACK_SIZE
-                val origDispH = (rotH * PLAYBACK_SIZE.toDouble() / rotW).roundToInt().coerceAtLeast(1)
                 val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
                 val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
                 val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
@@ -270,117 +249,127 @@ class VideoActivity : AppCompatActivity() {
                 val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
                 val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
                 AppLog.log(
-                    "params: decode=${decodeW}x${decodeH} work=${workW}x${workH} " +
-                        "playback=${origDispW}x${origDispH} model=${MODEL_INPUT}px " +
-                        "nTotal=$nTotal segStep=$segStep " +
-                        "(~${fps / segStep}fps, nSeg=$nSeg) step=$step " +
-                        "(~${fps / step}fps, nFrames=$nFrames)"
+                    "params: decode=${decodeW}x${decodeH} frame=${frameW}x${frameH} " +
+                        "padded=${padSide}x${padSide} offset=$xOffset,$yOffset " +
+                        "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep " +
+                        "(~${fps / segStep}fps, expectedSeg=$nSeg) step=$step " +
+                        "(~${fps / step}fps, expectedCls=$nFrames)"
                 )
 
+                val predictionsFile = File(dir, "predictions.csv")
+                val predictionWriter = PredictionCsvWriter(predictionsFile)
+                val segMasks = SegMaskWindow()
+                val pending = ArrayDeque<PendingFrame>()
                 val sums = mutableMapOf<String, Double>()
                 val counts = mutableMapOf<String, Int>()
+                var segCount = 0
+                var clsCount = 0
 
-                val segMasks = SegMaskWindow()
-                val ellipses = ArrayList<EllipseParams?>()
-                val origDisp = ArrayList<File>()
-                val lensCrops = ArrayList<File>()
-                val clsProbs = ArrayList<Float>()
-                val pending = ArrayDeque<PendingFrame>()
+                fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
+                    ellipse?.normalizedToPadded(padSide, xOffset, yOffset)
 
-                fun putEllipse(index: Int, params: EllipseParams?) {
-                    while (ellipses.size <= index) ellipses.add(null)
-                    ellipses[index] = params
+                fun probabilityToFrame(probability: Mat): Mat {
+                    val padded = Mat()
+                    try {
+                        Imgproc.resize(
+                            probability,
+                            padded,
+                            Size(padSide.toDouble(), padSide.toDouble()),
+                        )
+                        return padded.submat(Rect(xOffset, yOffset, frameW, frameH))
+                    } finally {
+                        padded.release()
+                    }
                 }
 
                 fun processCls(frame: PendingFrame) {
+                    val idx = frame.index
+                    var t = System.nanoTime()
+                    val k = (idx / segStep).toInt()
+                    val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
+                    val p0 = segMasks.get(k)
+                    val p1 = if (a == 0f) p0 else segMasks.get(k + 1)
+                    val interp = if (a == 0f) p0 else FloatArray(maskH * maskW) { j ->
+                        (1 - a) * p0[j] + a * p1[j]
+                    }
+                    acc("mask interp @${maskW}x${maskH}", sums, counts, t)
+
+                    t = System.nanoTime()
+                    val nativeMat = Mat(maskH, maskW, CvType.CV_32FC1)
+                    val probMat = try {
+                        nativeMat.put(0, 0, interp)
+                        probabilityToFrame(nativeMat)
+                    } finally {
+                        nativeMat.release()
+                    }
+                    val prediction = try {
+                        pipeline.lensPredictionFromProb(probMat)
+                    } finally {
+                        probMat.release()
+                    }
+                    val mask = prediction.mask
+                    acc("lens fit (CC+ellipse) per frame", sums, counts, t)
+
                     try {
-                        val idx = frame.index
-                        val tSec = idx / fps
-                        var t = System.nanoTime()
-                        val k = (idx / segStep).toInt()
-                        val k1 = k + 1
-                        val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
-                        val p0 = segMasks.get(k)
-                        val p1 = if (a == 0f) p0 else segMasks.get(k1)
-                        val interp = if (a == 0f) p0 else FloatArray(maskH * maskW) { j ->
-                            (1 - a) * p0[j] + a * p1[j]
-                        }
-                        acc("mask interp @${maskW}x${maskH}", sums, counts, t)
-
-                        t = System.nanoTime()
-                        val nativeMat = Mat(maskH, maskW, CvType.CV_32FC1)
-                        val probMat = Mat()
-                        try {
-                            nativeMat.put(0, 0, interp)
-                            Imgproc.resize(
-                                nativeMat, probMat, Size(workW.toDouble(), workH.toDouble())
+                        val geometry = pipeline.cropGeometry(mask)
+                        val ellipse = prediction.params
+                        val hasLens = ellipse != null && geometry != null
+                        if (a == 0f && idx % segStep == 0L) {
+                            predictionWriter.writeSeg(
+                                SegPrediction(idx, frame.ptsUs, normalizeEllipse(ellipse))
                             )
-                        } finally {
-                            nativeMat.release()
+                            segCount++
                         }
-                        val prediction = try {
-                            val result = pipeline.lensPredictionFromProb(probMat)
-                            if (a == 0f && idx % segStep == 0L) {
-                                putEllipse(k, result.params?.normalized(workW, workH))
-                            }
-                            result
-                        } finally {
-                            probMat.release()
-                        }
-                        val mask = prediction.mask
-                        acc("lens fit (CC+ellipse) per frame", sums, counts, t)
 
                         t = System.nanoTime()
-                        try {
-                            val hasLens = Core.countNonZero(mask) > 0
-                            val cropBgr = pipeline.cropFromMask(frame.bgrWork, mask)
+                        val probability = if (hasLens) {
+                            val crop = pipeline.cropFromMask(frame.bgrWork, mask, geometry!!)
                             try {
-                                val cropBitmap = pipeline.bgrToBitmap(cropBgr)
-                                val scaledCrop = Bitmap.createScaledBitmap(
-                                    cropBitmap, PLAYBACK_SIZE, PLAYBACK_SIZE, true
-                                )
-                                val lensFile = try {
-                                    writeJpeg(
-                                        scaledCrop,
-                                        File(
-                                            annotationDir
-                                                ?: throw IllegalStateException("annotation cache is unavailable"),
-                                            "lens_${frame.index}.jpg"
-                                        )
-                                    )
-                                } finally {
-                                    if (scaledCrop !== cropBitmap) scaledCrop.recycle()
-                                    cropBitmap.recycle()
-                                }
-                                acc("lens crop per frame", sums, counts, t)
-
-                                t = System.nanoTime()
-                                val p = if (hasLens) {
-                                    val q = pipeline.clsProb(cropBgr)
-                                    acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
-                                    q
-                                } else 0f
-                                origDisp.add(frame.origFile)
-                                lensCrops.add(lensFile)
-                                clsProbs.add(p)
-                                AppLog.log(
-                                    "frame idx=$idx tSec=$tSec cls=$p lens=$hasLens elapsed=${elapsedS()}s"
-                                )
-                                runOnUiThread {
-                                    txtResult.text = getString(
-                                        R.string.processing_cls,
-                                        clsProbs.size, nFrames, 100 * clsProbs.size / nFrames, elapsedS()
-                                    )
-                                }
+                                val value = pipeline.clsProb(crop)
+                                acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
+                                value
                             } finally {
-                                cropBgr.release()
+                                crop.release()
                             }
-                        } finally {
-                            mask.release()
+                        } else {
+                            0f
                         }
-                    } catch (e: Throwable) {
-                        AppLog.error("cls frame idx=${frame.index} failed", e)
-                        throw e
+                        val normalizedCrop = if (hasLens) {
+                            NormalizedCrop(
+                                (geometry!!.centerX + xOffset) / padSide,
+                                (geometry.centerY + yOffset) / padSide,
+                                geometry.size.toDouble() / padSide,
+                            )
+                        } else {
+                            null
+                        }
+                        predictionWriter.writeCls(
+                            ClsPrediction(
+                                idx,
+                                frame.ptsUs,
+                                if (hasLens) normalizeEllipse(ellipse) else null,
+                                normalizedCrop,
+                                probability,
+                            )
+                        )
+                        clsCount++
+                        AppLog.log(
+                            "frame idx=$idx ptsUs=${frame.ptsUs} cls=$probability " +
+                                "lens=$hasLens elapsed=${elapsedS()}s"
+                        )
+                        runOnUiThread {
+                            if (!destroyed) {
+                                txtResult.text = getString(
+                                    R.string.processing_cls,
+                                    clsCount,
+                                    nFrames,
+                                    100 * clsCount / nFrames,
+                                    elapsedS(),
+                                )
+                            }
+                        }
+                    } finally {
+                        mask.release()
                     }
                 }
 
@@ -401,84 +390,68 @@ class VideoActivity : AppCompatActivity() {
                         decodeW,
                         decodeH,
                         frameFilter = { _, idx -> idx % segStep == 0L || idx % step == 0L },
+                        shouldCancel = { destroyed },
                     ) { raw, ptsUs, idx ->
                         val isSeg = idx % segStep == 0L
                         val isCls = idx % step == 0L
                         var rotated: Bitmap? = null
-                        var square: Bitmap? = null
                         var work: Mat? = null
                         var workTransferred = false
                         try {
                             rotated = orient(raw, rotation)
-                            square = squareCrop(rotated)
-                            work = pipeline.bitmapToBgr(square)
+                            work = pipeline.bitmapToBgr(rotated)
 
                             if (isSeg) {
                                 val k = (idx / segStep).toInt()
+                                var t = System.nanoTime()
+                                val native = pipeline.segProbNative(work)
+                                val frameProb = native.probability
+                                acc("seg @${pipeline.segSize} (pad+ONNX)", sums, counts, t)
+                                t = System.nanoTime()
                                 try {
-                                    var t = System.nanoTime()
-                                    val frameProb = pipeline.segProbMatNative(work)
-                                    acc("seg @${pipeline.segSize} (pad+ONNX)", sums, counts, t)
-                                    t = System.nanoTime()
-                                    try {
-                                        if (!isCls) {
-                                            val workProb = Mat()
-                                            try {
-                                                Imgproc.resize(
-                                                    frameProb, workProb,
-                                                    Size(workW.toDouble(), workH.toDouble())
-                                                )
-                                                val params = pipeline.ellipseParamsFromProb(workProb)
-                                                putEllipse(
-                                                    k, params?.normalized(workW, workH)
-                                                )
-                                            } finally {
-                                                workProb.release()
-                                            }
+                                    require(
+                                        native.side == padSide && native.xOff == xOffset &&
+                                            native.yOff == yOffset
+                                    )
+                                    if (!isCls) {
+                                        val workProb = probabilityToFrame(frameProb)
+                                        val ellipse = try {
+                                            pipeline.ellipseParamsFromProb(workProb)
+                                        } finally {
+                                            workProb.release()
                                         }
-                                        require(
-                                            frameProb.rows() == maskH && frameProb.cols() == maskW
+                                        predictionWriter.writeSeg(
+                                            SegPrediction(idx, ptsUs, normalizeEllipse(ellipse))
                                         )
-                                        val pf = FloatArray(maskH * maskW)
-                                        frameProb.get(0, 0, pf)
-                                        segMasks.put(k, pf)
-                                    } finally {
-                                        frameProb.release()
+                                        segCount++
                                     }
-                                    acc("seg postproc->masks", sums, counts, t)
-                                    AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
-                                } catch (e: Throwable) {
-                                    AppLog.error("seg frame idx=$idx failed", e)
-                                    throw e
+                                    require(
+                                        frameProb.rows() == maskH && frameProb.cols() == maskW
+                                    )
+                                    val probabilities = FloatArray(maskH * maskW)
+                                    frameProb.get(0, 0, probabilities)
+                                    segMasks.put(k, probabilities)
+                                } finally {
+                                    frameProb.release()
                                 }
+                                acc("seg postproc->predictions", sums, counts, t)
+                                AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
                                 drainPending()
                                 runOnUiThread {
-                                    txtResult.text = getString(
-                                        R.string.processing_seg,
-                                        k + 1, nSeg, 100 * (k + 1) / nSeg, elapsedS()
-                                    )
+                                    if (!destroyed) {
+                                        txtResult.text = getString(
+                                            R.string.processing_seg,
+                                            k + 1,
+                                            nSeg,
+                                            100 * (k + 1) / nSeg,
+                                            elapsedS(),
+                                        )
+                                    }
                                 }
                             }
 
                             if (isCls) {
-                                val cacheStart = System.nanoTime()
-                                val scaledOrig = Bitmap.createScaledBitmap(
-                                    rotated, origDispW, origDispH, true
-                                )
-                                val origFile = try {
-                                    writeJpeg(
-                                        scaledOrig,
-                                        File(
-                                            annotationDir
-                                                ?: throw IllegalStateException("annotation cache is unavailable"),
-                                            "orig_${idx}.jpg"
-                                        )
-                                    )
-                                } finally {
-                                    if (scaledOrig !== rotated) scaledOrig.recycle()
-                                }
-                                acc("orig JPEG cache", sums, counts, cacheStart)
-                                val frame = PendingFrame(idx, origFile, work)
+                                val frame = PendingFrame(idx, ptsUs, work)
                                 if (isSeg) {
                                     processCls(frame)
                                 } else {
@@ -491,27 +464,28 @@ class VideoActivity : AppCompatActivity() {
                             throw e
                         } finally {
                             if (!workTransferred) work?.release()
-                            if (square != null && square !== rotated) square.recycle()
                             if (rotated != null && rotated !== raw) rotated.recycle()
                         }
                     }
-
                     drainPending()
                 } finally {
                     pending.forEach { it.bgrWork.release() }
                     segMasks.clear()
+                    predictionWriter.close()
                 }
-                if (clsProbs.isEmpty()) {
-                    throw IllegalStateException("no cls frames were produced")
+
+                if (destroyed) return@Thread
+                if (segCount == 0 || clsCount == 0) {
+                    throw IllegalStateException("no predictions were produced")
                 }
-                if (ellipses.isEmpty()) {
-                    throw IllegalStateException("no seg annotations were produced")
-                }
+                val predictions = PredictionCsvReader.read(predictionsFile)
+                require(predictions.seg.size == segCount && predictions.cls.size == clsCount)
                 AppLog.log(
-                    "single pass done: decodedFrames=${decodeResult.decodedFrames} " +
+                    "analysis done: decodedFrames=${decodeResult.decodedFrames} " +
                         "convertedFrames=${decodeResult.convertedFrames} " +
-                        "decodeMs=${decodeResult.decodeMs} conversionMs=${decodeResult.conversionMs} " +
-                        "processed=${clsProbs.size} segSamples=${ellipses.size}"
+                        "decodeMs=${decodeResult.decodeMs} " +
+                        "conversionMs=${decodeResult.conversionMs} " +
+                        "seg=${predictions.seg.size} cls=${predictions.cls.size}"
                 )
                 sums["decode (MediaCodec sequential)"] = decodeResult.decodeMs.toDouble()
                 counts["decode (MediaCodec sequential)"] =
@@ -521,75 +495,91 @@ class VideoActivity : AppCompatActivity() {
                     decodeResult.convertedFrames.toInt().coerceAtLeast(1)
 
                 val wallMs = (System.nanoTime() - wall0) / 1_000_000
-                val meanCls = if (clsProbs.isNotEmpty()) clsProbs.average() else 0.0
-                val storageBytes = origDisp.sumOf { it.length() } +
-                    lensCrops.sumOf { it.length() }
-                val summary = sums.entries.joinToString("\n") { (lbl, s) ->
-                    val n = counts[lbl]!!
-                    "$lbl:  mean %.2f ms  (n=$n)".format(s / n)
-                } + "\nfps=$fps  decoded=${decodeResult.decodedFrames}  converted=${decodeResult.convertedFrames}  " +
-                    "cls: ${clsProbs.size} samples (step=$step, ~${fps / step}fps, expected=$nFrames)  " +
-                    "seg: ${ellipses.size} samples (segStep=$segStep, ~${fps / segStep}fps, expected=$nSeg)" +
-                    "\ncls prob:  mean %.3f  min %.3f  max %.3f".format(
-                        meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f
+                val probabilities = predictions.cls.map { it.probability }
+                val meanCls = probabilities.average()
+                val summary = sums.entries.joinToString("\n") { (label, sum) ->
+                    val count = counts[label]!!
+                    "$label:  mean %.2f ms  (n=$count)".format(sum / count)
+                } + "\nfps=$fps decoded=${decodeResult.decodedFrames} " +
+                    "converted=${decodeResult.convertedFrames} " +
+                    "cls=${predictions.cls.size} (step=$step, expected=$nFrames) " +
+                    "seg=${predictions.seg.size} (segStep=$segStep, expected=$nSeg)" +
+                    "\ncls prob: mean %.3f min %.3f max %.3f".format(
+                        meanCls,
+                        probabilities.minOrNull() ?: 0f,
+                        probabilities.maxOrNull() ?: 0f,
                     ) +
-                    "\nJPEG storage: %.1f MiB".format(storageBytes / 1_048_576.0) +
-                    "\nprocessing total:  $wallMs ms" +
+                    "\npredictions CSV: %.1f KiB".format(predictionsFile.length() / 1024.0) +
+                    "\nanalysis total: $wallMs ms" +
                     "\nlog: $logPath"
                 val result = VideoResult(
-                    origDisp,
-                    ellipses.map { it },
-                    lensCrops, clsProbs, fps, step, segStep, summary,
-                    thresholdSel
+                    uri,
+                    predictionsFile,
+                    fps,
+                    step,
+                    segStep,
+                    rotation,
+                    decodeW,
+                    decodeH,
+                    frameW,
+                    frameH,
+                    padSide,
+                    xOffset,
+                    yOffset,
+                    summary,
+                    thresholdSel,
                 )
-                lastResult = result
-                AppLog.log("summary: " + playbackSummary(result).replace("\n", " | "))
-                playVideo(result)
+                AppLog.log("summary: " + playbackSummary(result, predictions).replace("\n", " | "))
+                runOnUiThread {
+                    if (!destroyed) {
+                        lastResult = result
+                        startPlayback(result)
+                    }
+                }
             } catch (e: Throwable) {
-                // Throwable (not just Exception): an Error in this thread would otherwise
-                // kill the whole process silently (app "returns to home screen")
-                stopPlayback()
+                if (destroyed) return@Thread
                 lastResult = null
                 clearAnnotationCache()
                 AppLog.error("processVideo failed after ${elapsedS()}s", e)
                 runOnUiThread {
-                    setBusy(false)
-                    txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-                    txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
+                    if (!destroyed) {
+                        stopPlayback()
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                        txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
+                    }
                 }
-            }
-        }.start()
-    }
-
-    // ---------------------------------------------------------------- playback (replayable)
-
-    /** Play the three videos in REAL TIME at the original fps: each processed frame is held
-     *  for `step` ticks, and the ellipse overlay morphs between adjacent seg samples. */
-    private fun writeJpeg(bmp: Bitmap, file: File): File {
-        FileOutputStream(file).use { out ->
-            if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
-                throw IllegalStateException("JPEG compression failed for $file")
+            } finally {
+                if (analysisThread === Thread.currentThread()) analysisThread = null
             }
         }
-        return file
+        analysisThread = worker
+        worker.start()
     }
 
     private fun clearAnnotationCache() {
         val dir = annotationDir ?: return
         annotationDir = null
         if (!dir.deleteRecursively() && dir.exists()) {
-            AppLog.error("could not delete annotation cache: ${dir.absolutePath}")
+            AppLog.error("could not delete prediction cache: ${dir.absolutePath}")
         }
     }
 
-    private fun playbackSummary(res: VideoResult): String {
-        val informative = res.infoIndices()
-        val total = res.clsProbs.size
-        return res.summary +
-            "\nplayback: ${PLAYBACK_SIZE}px  |  threshold: %.2f  |  informative: %d/%d (%.0f%%)".format(
-                res.threshold, informative.size, total,
-                100.0 * informative.size / total.coerceAtLeast(1)
+    private fun playbackSummary(res: VideoResult, predictions: PredictionSet): String {
+        val informative = predictions.cls.count {
+            it.probability >= res.threshold && it.ellipse != null && it.crop != null
+        }
+        val total = predictions.cls.size
+        val playback = (
+            "\nplayback: ${PLAYBACK_SIZE}px square  |  threshold: %.2f  |  " +
+                "informative: %d/%d (%.0f%%)"
+            ).format(
+                res.threshold,
+                informative,
+                total,
+                100.0 * informative / total.coerceAtLeast(1),
             )
+        return res.summary + playback
     }
 
     private fun restartWithThreshold() {
@@ -598,124 +588,205 @@ class VideoActivity : AppCompatActivity() {
         if (current.threshold == threshold) return
         val updated = current.copy(threshold = threshold)
         lastResult = updated
-        AppLog.log(
-            "reusing cached annotations: threshold=$threshold " +
-                "informative=${updated.infoIndices().size} segRerun=false clsRerun=false decodeRerun=false"
-        )
-        try {
-            playVideo(updated)
-        } catch (e: Throwable) {
-            playbackFailed(e)
-        }
+        AppLog.log("reusing predictions CSV with threshold=$threshold segRerun=false clsRerun=false")
+        startPlayback(updated)
     }
 
     private fun stopPlayback() {
-        playRunnable?.let { handler.removeCallbacks(it) }
-        playRunnable = null
+        playbackGeneration++
+        playbackCancelled = true
         playing = false
-        overlayRenderer?.release()
-        overlayRenderer = null
+        playbackThread?.interrupt()
+        playbackThread = null
+        synchronized(playbackLock) {
+            playbackRenderer?.release()
+            playbackRenderer = null
+        }
+        val oldCrop = currentCrop
+        val oldInfo = currentInfo
+        currentCrop = null
+        currentInfo = null
+        if (::imgVideoOrig.isInitialized) {
+            imgVideoOrig.setImageDrawable(null)
+            imgVideoCrop.setImageDrawable(null)
+            imgVideoInfo.setImageDrawable(null)
+        }
+        oldCrop?.recycle()
+        if (oldInfo != null && oldInfo !== oldCrop) oldInfo.recycle()
     }
 
-    private fun decodeJpeg(file: File): Bitmap =
-        BitmapFactory.decodeFile(file.absolutePath)
-            ?: throw IllegalStateException("could not decode cached JPEG")
-
-    private fun playVideo(res: VideoResult) {
+    private fun startPlayback(res: VideoResult) {
         stopPlayback()
-        val origDisp = res.origDisp
-        if (origDisp.isEmpty()) {
-            setBusy(false)
+        val generation = playbackGeneration
+        playbackCancelled = false
+        playing = true
+        setBusy(true)
+        txtResult.setText(R.string.playing_video)
+        txtTimings.text = res.summary
+        val renderer = try {
+            PlaybackFrameRenderer(
+                res.frameW,
+                res.frameH,
+                res.padSide,
+                res.xOffset,
+                res.yOffset,
+                PLAYBACK_SIZE,
+                ContextCompat.getColor(this, R.color.mask_green),
+            )
+        } catch (e: Throwable) {
+            playbackFailed(e)
             return
         }
-        val nFrames = origDisp.size
-        val step = res.step
-        val nTicks = nFrames * step
-        val ellipses = res.ellipses
-        val nEllipses = ellipses.size
-        val fps = res.fps
-        val segStep = res.segStep
-        val infoIdx = res.infoIndices()
-        val renderer = OverlayRenderer(ContextCompat.getColor(this, R.color.mask_green))
-        overlayRenderer = renderer
-        playing = true
-        runOnUiThread {
-            setBusy(true)
-            txtResult.setText(R.string.playing_video)
-            txtTimings.text = playbackSummary(res)
-            imgVideoInfo.setImageDrawable(null)
-            var tick = 0
-            var infoPtr = 0
-            var curI = -1
-            var curOrig: Bitmap? = null
-            var curCrop: Bitmap? = null
-            var curInfoI = -1
-            var curInfo: Bitmap? = null
-            val runnable = object : Runnable {
-                override fun run() {
+        synchronized(playbackLock) {
+            playbackRenderer = renderer
+        }
+
+        val worker = Thread {
+            try {
+                val predictions = PredictionCsvReader.read(res.predictionsFile)
+                if (predictions.seg.isEmpty() || predictions.cls.isEmpty()) {
+                    throw IllegalStateException("predictions file is empty")
+                }
+                val clsByIndex = predictions.cls.associateBy { it.frameIndex }
+                runOnUiThread {
+                    if (isPlaybackActive(generation)) {
+                        txtTimings.text = playbackSummary(res, predictions)
+                    }
+                }
+
+                var segPointer = 0
+                var playbackStartNs = 0L
+                val periodNs = (1_000_000_000L / res.fps).toLong().coerceAtLeast(1L)
+                SequentialVideoDecoder(this, res.uri).decode(
+                    res.decodeW,
+                    res.decodeH,
+                    frameFilter = { _, _ -> true },
+                    shouldCancel = { !isPlaybackActive(generation) },
+                ) { raw, _, idx ->
+                    if (playbackStartNs == 0L) playbackStartNs = System.nanoTime()
+                    val targetNs = playbackStartNs + idx * periodNs
+                    val remainingNs = targetNs - System.nanoTime()
+                    if (remainingNs > 0L) {
+                        Thread.sleep(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                    }
+                    val rotated = orient(raw, res.rotation)
                     try {
-                        val i = (tick / step).coerceAtMost(nFrames - 1)
-                        val k = (tick / segStep).coerceAtMost(nEllipses - 1)
-                        val k1 = (k + 1).coerceAtMost(nEllipses - 1)
-                        val a = ((tick - k * segStep).toFloat() / segStep).coerceIn(0f, 1f)
-                        if (i != curI) {
-                            curOrig?.recycle()
-                            curCrop?.recycle()
-                            curOrig = decodeJpeg(origDisp[i])
-                            curCrop = decodeJpeg(res.lensCrops[i])
-                            curI = i
+                        while (
+                            segPointer + 1 < predictions.seg.size &&
+                            predictions.seg[segPointer + 1].frameIndex <= idx
+                        ) {
+                            segPointer++
                         }
-                        val overlay = renderer.render(
-                            curOrig!!, ellipses[k], ellipses[k1], a
-                        )
-                        imgVideoOrig.setImageBitmap(overlay)
-                        imgVideoCrop.setImageBitmap(curCrop)
-                        while (infoPtr < infoIdx.size && infoIdx[infoPtr] <= i) infoPtr++
-                        if (infoPtr > 0) {
-                            val ii = infoIdx[infoPtr - 1]
-                            if (ii != curInfoI) {
-                                curInfo?.recycle()
-                                curInfo = decodeJpeg(res.lensCrops[ii])
-                                curInfoI = ii
+                        val left = predictions.seg[segPointer]
+                        val right = predictions.seg[
+                            (segPointer + 1).coerceAtMost(predictions.seg.lastIndex)
+                        ]
+                        val fraction = if (right.frameIndex == left.frameIndex) {
+                            0f
+                        } else {
+                            ((idx - left.frameIndex).toFloat() /
+                                (right.frameIndex - left.frameIndex)).coerceIn(0f, 1f)
+                        }
+                        val cls = if (idx % res.step == 0L) clsByIndex[idx] else null
+                        val frame = synchronized(playbackLock) {
+                            if (isPlaybackActive(generation)) {
+                                renderer.render(
+                                    rotated,
+                                    left.ellipse,
+                                    right.ellipse,
+                                    fraction,
+                                    cls,
+                                )
+                            } else {
+                                null
                             }
-                            imgVideoInfo.setImageBitmap(curInfo)
-                        } else {
-                            imgVideoInfo.setImageDrawable(null)
                         }
-                        tick++
-                        if (tick < nTicks) {
-                            handler.postDelayed(this, (1000L / fps).toLong().coerceAtLeast(1L))
-                        } else {
-                            playing = false
-                            playRunnable = null
-                            renderer.release()
-                            if (overlayRenderer === renderer) overlayRenderer = null
-                            setBusy(false)
-                            txtResult.setTextColor(
-                                ContextCompat.getColor(this@VideoActivity, R.color.teal_700)
-                            )
-                            txtResult.setText(R.string.replay_hint)
+                        if (frame != null) {
+                            runOnUiThread {
+                                if (isPlaybackActive(generation)) {
+                                    showPlaybackFrame(frame, cls, res.threshold)
+                                } else {
+                                    frame.crop?.recycle()
+                                }
+                            }
                         }
-                    } catch (e: Throwable) {
-                        playbackFailed(e)
+                    } finally {
+                        if (rotated !== raw) rotated.recycle()
+                    }
+                }
+                synchronized(playbackLock) {
+                    if (playbackRenderer === renderer) {
+                        renderer.release()
+                        playbackRenderer = null
+                    }
+                }
+                runOnUiThread {
+                    if (isPlaybackActive(generation)) finishPlayback(generation)
+                }
+            } catch (e: Throwable) {
+                synchronized(playbackLock) {
+                    if (playbackRenderer === renderer) {
+                        renderer.release()
+                        playbackRenderer = null
+                    }
+                }
+                if (isPlaybackActive(generation)) {
+                    runOnUiThread {
+                        if (isPlaybackActive(generation)) playbackFailed(e)
                     }
                 }
             }
-            playRunnable = runnable
-            handler.post(runnable)
         }
+        playbackThread = worker
+        worker.start()
+    }
+
+    private fun isPlaybackActive(generation: Long): Boolean =
+        playing && !destroyed && !playbackCancelled && playbackGeneration == generation
+
+    private fun showPlaybackFrame(
+        frame: PlaybackFrame,
+        cls: ClsPrediction?,
+        threshold: Float,
+    ) {
+        imgVideoOrig.setImageBitmap(frame.original)
+        val newCrop = frame.crop ?: return
+        val oldCrop = currentCrop
+        val oldInfo = currentInfo
+        currentCrop = newCrop
+        imgVideoCrop.setImageBitmap(newCrop)
+        if (cls != null && cls.probability >= threshold && cls.ellipse != null && cls.crop != null) {
+            currentInfo = newCrop
+            imgVideoInfo.setImageBitmap(newCrop)
+        }
+        if (oldCrop != null && oldCrop !== currentCrop && oldCrop !== currentInfo) {
+            oldCrop.recycle()
+        }
+        if (
+            oldInfo != null && oldInfo !== oldCrop && oldInfo !== currentCrop &&
+            oldInfo !== currentInfo
+        ) {
+            oldInfo.recycle()
+        }
+    }
+
+    private fun finishPlayback(generation: Long) {
+        if (generation != playbackGeneration) return
+        playing = false
+        playbackThread = null
+        setBusy(false)
+        txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
+        txtResult.setText(R.string.replay_hint)
     }
 
     private fun playbackFailed(error: Throwable) {
         AppLog.error("playback failed", error)
         stopPlayback()
-        runOnUiThread {
-            setBusy(false)
-            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-            txtResult.text = getString(
-                R.string.playback_error, error.javaClass.simpleName, error.message
-            )
-        }
+        setBusy(false)
+        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+        txtResult.text = getString(
+            R.string.playback_error, error.javaClass.simpleName, error.message
+        )
     }
 
     private fun setBusy(busy: Boolean) {
@@ -731,7 +802,6 @@ class VideoActivity : AppCompatActivity() {
     private companion object {
         const val MODEL_INPUT = 128
         const val PLAYBACK_SIZE = 512
-        const val JPEG_QUALITY = 85
         const val DEFAULT_SEG_FPS_INDEX = 3
         const val DEFAULT_CLS_FPS_INDEX = 5
         const val DEFAULT_THRESHOLD_INDEX = 9

@@ -98,63 +98,66 @@ directory from a freshly pulled clone (see Step 1).
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
      the ellipse lens mask overlay, the lens crop, on-device timings, and the
      informative-frame probability.
-   - *Single video*: tap **"Pick video"** → choose an mp4. One sequential
-     **`MediaExtractor` + `MediaCodec`** pass decodes the clip in presentation order. Seg
-     defaults to 5 fps and crop + cls to 15 fps (both selectable). Only the union of those
-     frames is color-converted; a frame needed by both stages is converted once. Cls frames
-     between seg samples wait in a short queue for the next mask, preserving the previous
-     5→15 fps interpolation. `METADATA_KEY_VIDEO_ROTATION` is applied via `Matrix.postRotate`
-     so portrait videos (coded landscape) show upright. Three synced videos play in **real
-     time at the original fps**: original + ellipse overlay, lens-cropped, and informative-only
-     lens crops. **Replay** re-plays the result. The selected seg/cls fps applies to the entire
-     video; there is no duration-based frame cap.
+   - *Single video*: tap **"Pick video"** → choose an mp4. Processing has two passes. The
+     analysis pass decodes the clip once, runs seg at 5 fps and crop + cls at 15 fps by default,
+     and writes `predictions.csv`. The playback pass reads that CSV and decodes the MP4 again.
+     Every full frame is centered inside a black square with side `max(width, height)` before
+     the **128×128** seg input is made; this matches `informative_frames/crop_frames.py` rather
+     than center-cropping the image. Mask interpolation also happens at **128×128**. Lens/cls
+     geometry is mapped back through the padding offsets, and crops use a square black
+     `crop_and_pad` canvas so their contents are not stretched. Three synchronized views show
+     the padded square original + ellipse overlay, square lens crops, and informative lens
+     crops. **Replay** reads the predictions and decodes the video again. The selected seg/cls
+     fps applies to the entire video; there is no duration-based frame cap.
 
-### Playback parameters and annotation reuse
+### Predictions and playback reuse
 
 Before processing, three parameters are selectable: seg fps, cls fps, and informative-frame
 confidence threshold (0.05–0.95, default 0.50). A frame is informative when
 `clsProbability >= threshold`.
 
-The processing pass caches normalized ellipse parameters (center, full axis lengths, and angle),
-every cls probability, and compressed original/lens frames for the current activity. Original JPEGs
-are 512 px wide with native aspect ratio; lens JPEGs are 512×512 (quality 85). They are streamed to
-an app-cache directory, not retained as heap byte arrays. Playback always uses these 512 px images;
-this does not change the 128×128 model inputs or the source working resolution.
+The analysis pass writes `predictions.csv` in the current run's app-cache directory. Seg rows store
+the frame index, presentation timestamp, and normalized ellipse center, full axis lengths, and
+angle. Cls rows additionally store the normalized square-crop center and size, plus the cls
+probability. Coordinates are normalized to the black-padded square, so they can be reconstructed
+at any playback size. No probability-mask images or original/lens JPEGs are saved.
 
-Native 128×128 probability masks are used for cls-mask interpolation during extraction. Only the
-current and previous masks are retained, so this buffer has constant size regardless of video
-duration. The interpolated map is resized to the working resolution for the existing lens/cls
-ellipse and crop computations, then released before playback. The original-video overlay instead
-interpolates the cached ellipse parameters and maps them into the centered square region used for
-model input. Playback decodes only the current JPEG files and reuses native OpenCV mats for ellipse
-rendering. The cache is deleted when a new video is processed or the activity is destroyed.
+Only the current and previous native **128×128** probability masks are retained during analysis.
+For lens/cls, the interpolated map is resized to the padded side and cropped back through the
+padding offsets, matching the reference Python geometry. A component too small to fit an ellipse is
+treated as no lens with score 0, because playback stores ellipse geometry rather than fallback mask
+images. A decoding or processing error aborts the run instead of silently producing a shortened or
+re-timed result.
 
-There is no long-video sample cap. Processing work, annotation-list memory, pending-frame memory,
-and JPEG cache usage therefore grow with duration and the selected fps; only the probability-mask
-window is constant-size. A decoding or processing error aborts the run instead of silently
-producing a shortened or re-timed result.
+Playback reads the CSV and decodes the original MP4 again. The first view is a **512×512** black
+padded square with the interpolated ellipse overlay. The second reconstructs the lens mask and
+places the crop inside a **512×512** square black canvas at cls samples; the crop itself is not
+stretched to fit. The third holds the latest informative crop between informative samples. Playback
+rendering runs on a background decoder thread, while only view updates run on the UI thread.
 
-After a result exists, seg/cls fps are locked. The threshold remains editable, including during
-playback, and changing it restarts playback from the cached annotations with **no seg run, cls run,
-or original-video decode**. Picking another video unlocks the processing parameters and replaces
-the cache. This reuse lasts for the current activity and rebuilds the three playback views; it does
-not export an MP4 or persist annotations across app restarts. The summary reports the current
-threshold, informative count, and compressed JPEG storage size.
+After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
+another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces
+the predictions. The cache lasts for the current activity and is deleted when a new video is
+processed or the activity is destroyed; the app does not export an MP4 or persist predictions
+across app restarts.
+
+There is no long-video sample cap. Analysis work, pending-frame memory, CSV size, and playback work
+grow with duration and the selected fps, but there is no linear JPEG-frame cache. Only the
+probability-mask window is constant-size.
 
 ## Performance design and benchmark logs
 
-At 30 fps with the default settings, `segStep=6` and `step=2`. The old implementation decoded
-every frame twice and converted every frame to a Bitmap in both sweeps (60 conversions per
-second of video). The single pass decodes 30 frames and converts only the 15 fps union, so it
-halves hardware decoding and reduces YUV/Bitmap conversion by 4×. At most two cls frames wait
-for the next seg mask with these settings; pending frames hold working-resolution OpenCV mats,
-not full-size Bitmaps.
+At 30 fps with the default settings, `segStep=6` and `step=2`. Analysis decodes 30 frames per
+second and converts only the 15 fps seg/cls union. Playback then performs a second, full-rate decode
+so the padded original can be shown at 30 fps; cls crops are reconstructed only at the 15 fps cls
+samples. At most two cls frames wait for the next seg mask with these settings. Pending frames hold
+full rotated-frame OpenCV mats, not square-cropped mats or JPEGs.
 
 The native 128×128 mask window removes the former working→half-working→working resize round trip.
-Lens/cls ellipse fitting still uses the working resolution to limit changes to crop geometry, but
-noisy probability maps can produce small post-processing differences from logs produced by the old
-half-working-resolution buffer. Compare lens crops and cls scores when benchmarking against those
-older runs.
+For lens/cls, the interpolated map is resized to the padded square and mapped back through the
+padding offsets before ellipse fitting and cropping. This follows the reference Python geometry;
+noisy maps can still produce small differences from older Android logs that used center cropping
+and a half-working-resolution buffer.
 
 The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
 NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes
@@ -168,10 +171,10 @@ reports total wall time and mean milliseconds per invocation for:
 - `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
 - `YUV->RGBA + scale`: conversion only, averaged over converted frames;
 - `seg @128` and `cls @128`: preprocessing + ONNX for each model invocation;
-- mask interpolation, ellipse fitting, lens cropping, and original/lens JPEG caching separately.
+- mask interpolation, ellipse fitting, lens cropping/cls, and predictions CSV writing separately.
 
-Model loading is excluded from `processing total`. Decoder callback work is excluded from both
-decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
+Model loading and the later playback pass are excluded from `analysis total`. Decoder callback
+work is excluded from both decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
 and converted frame counts, actual and metadata-estimated sample counts, fps, and frame steps.
 Any decoding or processing error aborts the run and is logged with its frame index.
 
