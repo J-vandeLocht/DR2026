@@ -28,6 +28,7 @@ class VideoActivity : AppCompatActivity() {
     private lateinit var btnPickVideo: Button
     private lateinit var btnReplay: Button
     private lateinit var progress: ProgressBar
+    private lateinit var analysisProgress: ProgressBar
     private lateinit var txtResult: TextView
     private lateinit var txtTimings: TextView
     private lateinit var imgVideoOrig: ImageView
@@ -96,6 +97,7 @@ class VideoActivity : AppCompatActivity() {
         btnPickVideo = findViewById(R.id.btnPickVideo)
         btnReplay = findViewById(R.id.btnReplay)
         progress = findViewById(R.id.progressRunning)
+        analysisProgress = findViewById(R.id.progressAnalysis)
         txtResult = findViewById(R.id.txtResult)
         txtTimings = findViewById(R.id.txtTimings)
         imgVideoOrig = findViewById(R.id.imgVideoOrig)
@@ -189,9 +191,11 @@ class VideoActivity : AppCompatActivity() {
         stopPlayback()
         lastResult = null
         clearAnnotationCache()
+        analysisProgress.progress = 0
+        analysisProgress.visibility = View.VISIBLE
         setBusy(true)
         txtResult.setTextColor(ContextCompat.getColor(this, R.color.teal_700))
-        txtResult.setText(R.string.running)
+        txtResult.setText(R.string.extracting_video)
         txtTimings.text = ""
 
         val worker = Thread {
@@ -277,6 +281,28 @@ class VideoActivity : AppCompatActivity() {
                 val counts = mutableMapOf<String, Int>()
                 var segCount = 0
                 var clsCount = 0
+                var postedProgress = 0
+
+                fun postAnalysisProgress(percent: Int) {
+                    if (percent == postedProgress) return
+                    postedProgress = percent
+                    runOnUiThread {
+                        if (!destroyed && percent > analysisProgress.progress) {
+                            analysisProgress.progress = percent
+                        }
+                    }
+                }
+
+                fun updateAnalysisProgress() {
+                    postAnalysisProgress(
+                        PlaybackPolicy.extractionProgress(
+                            segCount,
+                            clsCount,
+                            nSeg,
+                            nFrames,
+                        )
+                    )
+                }
 
                 fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
                     ellipse?.normalized(padSide, padSide)
@@ -351,17 +377,7 @@ class VideoActivity : AppCompatActivity() {
                             "frame idx=$idx ptsUs=${frame.ptsUs} cls=$probability " +
                                 "lens=$hasLens elapsed=${elapsedS()}s"
                         )
-                        runOnUiThread {
-                            if (!destroyed) {
-                                txtResult.text = getString(
-                                    R.string.processing_cls,
-                                    clsCount,
-                                    nFrames,
-                                    100 * clsCount / nFrames,
-                                    elapsedS(),
-                                )
-                            }
-                        }
+                        updateAnalysisProgress()
                     } finally {
                         mask.release()
                     }
@@ -412,6 +428,7 @@ class VideoActivity : AppCompatActivity() {
                                             SegPrediction(idx, ptsUs, normalizeEllipse(ellipse))
                                         )
                                         segCount++
+                                        updateAnalysisProgress()
                                     }
                                     require(
                                         frameProb.rows() == maskH && frameProb.cols() == maskW
@@ -425,17 +442,6 @@ class VideoActivity : AppCompatActivity() {
                                 acc("seg postproc->predictions", sums, counts, t)
                                 AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
                                 drainPending()
-                                runOnUiThread {
-                                    if (!destroyed) {
-                                        txtResult.text = getString(
-                                            R.string.processing_seg,
-                                            k + 1,
-                                            nSeg,
-                                            100 * (k + 1) / nSeg,
-                                            elapsedS(),
-                                        )
-                                    }
-                                }
                             }
 
                             if (isCls) {
@@ -468,6 +474,7 @@ class VideoActivity : AppCompatActivity() {
                 }
                 val predictions = PredictionCsvReader.read(predictionsFile)
                 require(predictions.seg.size == segCount && predictions.cls.size == clsCount)
+                postAnalysisProgress(100)
                 AppLog.log(
                     "analysis done: decodedFrames=${decodeResult.decodedFrames} " +
                         "convertedFrames=${decodeResult.convertedFrames} " +
@@ -604,6 +611,7 @@ class VideoActivity : AppCompatActivity() {
     }
 
     private fun startPlayback(res: VideoResult) {
+        analysisProgress.visibility = View.GONE
         stopPlayback()
         val generation = playbackGeneration
         playbackCancelled = false
@@ -779,7 +787,9 @@ class VideoActivity : AppCompatActivity() {
 
     private fun setBusy(busy: Boolean) {
         val hasResult = lastResult != null
-        progress.visibility = if (busy) View.VISIBLE else View.GONE
+        if (!busy) analysisProgress.visibility = View.GONE
+        progress.visibility =
+            if (busy && analysisProgress.visibility != View.VISIBLE) View.VISIBLE else View.GONE
         btnPickVideo.isEnabled = !busy
         btnReplay.isEnabled = !busy && hasResult
         spinSegFps.isEnabled = PlaybackPolicy.processingFpsEnabled(busy, hasResult)

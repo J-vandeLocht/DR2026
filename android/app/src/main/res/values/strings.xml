@@ -16,9 +16,7 @@
     <string name="label_video_orig">Padded square original (original fps, ellipse overlay)</string>
     <string name="label_video_lens">Square lens crop (black padding, cls samples)</string>
     <string name="label_video_info">Informative lens crops (cls ≥ threshold)</string>
-    <string name="processing_video">Processing… %1$d/%2$d</string>
-    <string name="processing_seg">Seg masks: %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
-    <string name="processing_cls">Crop + cls: %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
+    <string name="extracting_video">Extracting annotations…</string>
     <string name="label_seg_fps">Seg fps</string>
     <string name="label_cls_fps">Cls fps</string>
     <string name="label_confidence_threshold">Confidence</string>

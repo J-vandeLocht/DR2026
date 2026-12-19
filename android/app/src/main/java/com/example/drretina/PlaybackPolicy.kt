@@ -23,6 +23,19 @@ internal object PlaybackPolicy {
         return ((totalFrames.toLong() + step - 1L) / step).toInt()
     }
 
+    fun extractionProgress(
+        completedSeg: Int,
+        completedCls: Int,
+        expectedSeg: Int,
+        expectedCls: Int,
+    ): Int {
+        require(completedSeg >= 0 && completedCls >= 0 && expectedSeg >= 0 && expectedCls >= 0)
+        val expectedTotal = expectedSeg.toLong() + expectedCls.toLong()
+        require(expectedTotal > 0)
+        val completedTotal = completedSeg.toLong() + completedCls.toLong()
+        return (100L * completedTotal / expectedTotal).coerceIn(0L, 99L).toInt()
+    }
+
     fun interpolateEllipse(
         first: EllipseParams?,
         second: EllipseParams?,
