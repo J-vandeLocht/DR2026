@@ -106,8 +106,29 @@ directory from a freshly pulled clone (see Step 1).
      5→15 fps interpolation. `METADATA_KEY_VIDEO_ROTATION` is applied via `Matrix.postRotate`
      so portrait videos (coded landscape) show upright. Three synced videos play in **real
      time at the original fps**: original + mask overlay, lens-cropped, and informative-only
-     lens crops. **Replay** re-plays the result. Long videos are capped at 900 seg masks and
+     lens crops. **Replay** re-plays the result. Long videos are capped at 300 seg masks and
      900 cls frames.
+
+### Playback parameters and annotation reuse
+
+Before processing, four parameters are selectable: seg fps, cls fps, playback resolution
+(128/256/384/512 px), and informative-frame confidence threshold (0.05–0.95, default 0.50).
+A frame is informative when `clsProbability >= threshold`.
+
+The processing pass caches the seg masks, every cls probability, and compressed original/lens
+frames for the current activity. Original and lens JPEGs are streamed to an app-cache directory at
+up to 512 px (quality 85), not retained as heap byte arrays; overlay masks remain at 128 px to bound
+memory. The source working resolution is unchanged; 512 px is a storage/playback cap, not a
+model-input increase. Playback reads and expands only the current JPEG files and reuses native
+OpenCV mats for mask interpolation and overlay rendering. The cache is deleted when a new video is
+processed or the activity is destroyed.
+
+After a result exists, seg/cls fps are locked. Threshold and resolution remain editable, including
+during playback, and changing either one restarts playback from the cached annotations with **no
+seg run, cls run, or original-video decode**. Picking another video unlocks the processing parameters
+and replaces the cache. This reuse lasts for the current activity and rebuilds the three playback
+views; it does not export an MP4 or persist annotations across app restarts. The summary
+reports the current threshold, informative count, and compressed JPEG storage size.
 
 ## Performance design and benchmark logs
 
@@ -130,7 +151,7 @@ reports total wall time and mean milliseconds per invocation for:
 - `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
 - `YUV->RGBA + scale`: conversion only, averaged over converted frames;
 - `seg @128` and `cls @128`: preprocessing + ONNX for each model invocation;
-- mask interpolation, ellipse fitting, and lens cropping separately.
+- mask interpolation, ellipse fitting, lens cropping, and original/lens JPEG caching separately.
 
 Model loading is excluded from `processing total`. Decoder callback work is excluded from both
 decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
@@ -170,8 +191,10 @@ These optimizations introduce no quantization, model replacement, or input-resol
 
 ## Notes / later improvements
 
-- Both models run on CPU (XNNPACK) at 128×128. NNAPI is a possible future experiment, but it
-  needs a separate accuracy and latency comparison on the target phone.
+- Video decoding uses the S23's hardware MediaCodec decoder. Both models and OpenCV processing run
+  on CPU (XNNPACK/native CPU code) at 128×128; the Adreno GPU and Hexagon DSP/NPU are not used for
+  model inference. NNAPI or Qualcomm QNN are possible future experiments, but need separate
+  accuracy and latency comparisons on the target phone.
 - Prototype uses the fold-0 checkpoints; a release model should be retrained on all data.
 - Camera capture instead of gallery pick needs CAMERA permission + FileProvider —
   deliberately left out of this minimal version.

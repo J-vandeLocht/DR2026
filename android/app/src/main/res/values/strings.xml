@@ -15,12 +15,41 @@
     <string name="label_crop">Lens crop — ellipse crop (input to cls model)</string>
     <string name="label_video_orig">Original video (original fps, mask overlay)</string>
     <string name="label_video_lens">Lens-cropped video (ellipse crop per frame, original fps)</string>
-    <string name="label_video_info">Informative frames only (lens crops, cls ≥ 0.5, original fps)</string>
+    <string name="label_video_info">Informative frames only (cached cls ≥ threshold, original fps)</string>
     <string name="processing_video">Processing… %1$d/%2$d</string>
     <string name="processing_seg">Seg masks: %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
     <string name="processing_cls">Crop + cls: %1$d/%2$d (%3$d%%) — %4$d s elapsed</string>
     <string name="label_seg_fps">Seg fps</string>
     <string name="label_cls_fps">Cls fps</string>
+    <string name="label_playback_resolution">Playback px</string>
+    <string name="label_confidence_threshold">Confidence</string>
+    <string-array name="playback_resolution_options">
+        <item>128</item>
+        <item>256</item>
+        <item>384</item>
+        <item>512</item>
+    </string-array>
+    <string-array name="threshold_options">
+        <item>0.05</item>
+        <item>0.10</item>
+        <item>0.15</item>
+        <item>0.20</item>
+        <item>0.25</item>
+        <item>0.30</item>
+        <item>0.35</item>
+        <item>0.40</item>
+        <item>0.45</item>
+        <item>0.50</item>
+        <item>0.55</item>
+        <item>0.60</item>
+        <item>0.65</item>
+        <item>0.70</item>
+        <item>0.75</item>
+        <item>0.80</item>
+        <item>0.85</item>
+        <item>0.90</item>
+        <item>0.95</item>
+    </string-array>
     <string-array name="fps_options">
         <item>1</item>
         <item>2</item>
@@ -32,4 +61,5 @@
     </string-array>
     <string name="log_writing">Log file: %1$s</string>
     <string name="playing_video">Playing videos (original fps)…</string>
+    <string name="playback_error">Playback error: %1$s: %2$s</string>
 </resources>
