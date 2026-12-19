@@ -143,9 +143,8 @@ class SequentialVideoDecoder(
                                 if (image != null) {
                                     pendingBitmap = yuvImageToBitmap(image, outWidth, outHeight)
                                 } else {
-                                    AppLog.log(
-                                        "getOutputImage returned null at outIdx=$outIdx " +
-                                            "pts=$pendingPtsUs"
+                                    throw IllegalStateException(
+                                        "decoder returned a null image at outIdx=$outIdx pts=$pendingPtsUs"
                                     )
                                 }
                             } finally {

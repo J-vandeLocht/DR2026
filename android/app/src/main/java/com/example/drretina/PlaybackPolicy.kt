@@ -1,5 +1,7 @@
 package com.example.drretina
 
+import kotlin.math.roundToInt
+
 internal object PlaybackPolicy {
     fun informativeIndices(probabilities: List<Float>, threshold: Float): List<Int> =
         probabilities.mapIndexedNotNull { index, probability ->
@@ -9,6 +11,17 @@ internal object PlaybackPolicy {
     fun processingFpsEnabled(busy: Boolean, hasResult: Boolean): Boolean = !busy && !hasResult
 
     fun thresholdEnabled(busy: Boolean, hasResult: Boolean): Boolean = !busy || hasResult
+
+    fun processingStep(sourceFps: Float, requestedFps: Float): Int {
+        require(sourceFps.isFinite() && sourceFps > 0f)
+        require(requestedFps.isFinite() && requestedFps > 0f)
+        return (sourceFps / requestedFps).roundToInt().coerceAtLeast(1)
+    }
+
+    fun sampleCount(totalFrames: Int, step: Int): Int {
+        require(totalFrames >= 0 && step > 0)
+        return ((totalFrames.toLong() + step - 1L) / step).toInt()
+    }
 
     fun interpolateEllipse(
         first: EllipseParams?,

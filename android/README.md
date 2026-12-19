@@ -106,8 +106,8 @@ directory from a freshly pulled clone (see Step 1).
      5→15 fps interpolation. `METADATA_KEY_VIDEO_ROTATION` is applied via `Matrix.postRotate`
      so portrait videos (coded landscape) show upright. Three synced videos play in **real
      time at the original fps**: original + ellipse overlay, lens-cropped, and informative-only
-     lens crops. **Replay** re-plays the result. Long videos are capped at 300 seg masks and
-     900 cls frames.
+     lens crops. **Replay** re-plays the result. The selected seg/cls fps applies to the entire
+     video; there is no duration-based frame cap.
 
 ### Playback parameters and annotation reuse
 
@@ -121,12 +121,18 @@ are 512 px wide with native aspect ratio; lens JPEGs are 512×512 (quality 85). 
 an app-cache directory, not retained as heap byte arrays. Playback always uses these 512 px images;
 this does not change the 128×128 model inputs or the source working resolution.
 
-Probability masks are resized to half resolution only for cls-mask interpolation during extraction.
-They are released before playback and are not part of the reusable result. The original-video
-overlay instead interpolates the cached ellipse parameters and maps them into the centered square
-region used for model input. Playback decodes only the current JPEG files and reuses native OpenCV
-mats for ellipse rendering. The cache is deleted when a new video is processed or the activity is
-destroyed.
+Native 128×128 probability masks are used for cls-mask interpolation during extraction. Only the
+current and previous masks are retained, so this buffer has constant size regardless of video
+duration. The interpolated map is resized to the working resolution for the existing lens/cls
+ellipse and crop computations, then released before playback. The original-video overlay instead
+interpolates the cached ellipse parameters and maps them into the centered square region used for
+model input. Playback decodes only the current JPEG files and reuses native OpenCV mats for ellipse
+rendering. The cache is deleted when a new video is processed or the activity is destroyed.
+
+There is no long-video sample cap. Processing work, annotation-list memory, pending-frame memory,
+and JPEG cache usage therefore grow with duration and the selected fps; only the probability-mask
+window is constant-size. A decoding or processing error aborts the run instead of silently
+producing a shortened or re-timed result.
 
 After a result exists, seg/cls fps are locked. The threshold remains editable, including during
 playback, and changing it restarts playback from the cached annotations with **no seg run, cls run,
@@ -144,6 +150,12 @@ halves hardware decoding and reduces YUV/Bitmap conversion by 4×. At most two c
 for the next seg mask with these settings; pending frames hold working-resolution OpenCV mats,
 not full-size Bitmaps.
 
+The native 128×128 mask window removes the former working→half-working→working resize round trip.
+Lens/cls ellipse fitting still uses the working resolution to limit changes to crop geometry, but
+noisy probability maps can produce small post-processing differences from logs produced by the old
+half-working-resolution buffer. Compare lens crops and cls scores when benchmarking against those
+older runs.
+
 The decoder also handles the codec crop rectangle and planar/semi-planar YUV strides. NV12 versus
 NV21 is detected from the U/V plane addresses, and conversion produces RGBA directly. This fixes
 the previous V-before-U/NV12 and BGR/RGB mismatch, so updated predictions can differ from the old
@@ -160,7 +172,8 @@ reports total wall time and mean milliseconds per invocation for:
 
 Model loading is excluded from `processing total`. Decoder callback work is excluded from both
 decoder timings, so the categories no longer double-count seg/cls. The log also records decoded
-and converted frame counts, frame errors, fps, and frame steps.
+and converted frame counts, actual and metadata-estimated sample counts, fps, and frame steps.
+Any decoding or processing error aborts the run and is logged with its frame index.
 
 Within each model call, ImageNet normalization uses a 256-entry lookup per channel with identical
 float32 values, the CLAHE instance is reused, mask bounds use native `boundingRect`, and temporary

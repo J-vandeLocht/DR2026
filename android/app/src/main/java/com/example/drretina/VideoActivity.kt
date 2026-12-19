@@ -48,8 +48,8 @@ import kotlin.math.roundToInt
  *
  * Seg runs every segStep-th frame. A cls frame between two seg frames waits in a short
  * queue until the next mask is available, then uses the same interpolation as the former
- * two-pass implementation: m(t) = (1-a)*p_k + a*p_{k+1}. Work-res probability masks are stored
- * at half resolution only while extraction is running.
+ * two-pass implementation: m(t) = (1-a)*p_k + a*p_{k+1}. Only the current and previous
+ * native 128x128 probability masks are retained while extraction is running.
  *
  * Normalized ellipse parameters, cls probabilities, and compressed 512 px frames are cached for
  * this activity. Threshold changes rebuild playback without seg, cls, or another video decode;
@@ -257,28 +257,18 @@ class VideoActivity : AppCompatActivity() {
                 val workSide = minOf(fw, fh) / 2
                 val workW = workSide
                 val workH = workSide
-                val halfW = workSide / 2
-                val halfH = workSide / 2 // interpolation masks stay at half res during extraction
+                val maskW = pipeline.segSize
+                val maskH = pipeline.segSize
                 val rotW = if (rotation % 180 != 0) fh else fw
                 val rotH = if (rotation % 180 != 0) fw else fh
                 val origDispW = PLAYBACK_SIZE
                 val origDispH = (rotH * PLAYBACK_SIZE.toDouble() / rotW).roundToInt().coerceAtLeast(1)
                 val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
                 val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
-                // cls is capped at MAX_FRAMES and seg at MAX_SEG_FRAMES on long videos
-                val clsCapStep = (nTotal + MAX_FRAMES - 1) / MAX_FRAMES
-                val segCapStep = (nTotal + MAX_SEG_FRAMES - 1) / MAX_SEG_FRAMES
-                val step = maxOf(
-                    (fps / clsFpsSel).roundToInt().coerceAtLeast(1),
-                    clsCapStep
-                )
-                val segStep = maxOf(
-                    (fps / segFpsSel).roundToInt().coerceAtLeast(1),
-                    segCapStep,
-                    1
-                )
-                val nFrames = (nTotal + step - 1) / step       // cls frames
-                val nSeg = (nTotal + segStep - 1) / segStep     // seg masks
+                val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
+                val segStep = PlaybackPolicy.processingStep(fps, segFpsSel)
+                val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
+                val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
                 AppLog.log(
                     "params: decode=${decodeW}x${decodeH} work=${workW}x${workH} " +
                         "playback=${origDispW}x${origDispH} model=${MODEL_INPUT}px " +
@@ -289,44 +279,49 @@ class VideoActivity : AppCompatActivity() {
 
                 val sums = mutableMapOf<String, Double>()
                 val counts = mutableMapOf<String, Int>()
-                var frameErrors = 0
 
-                val probHalf = Array<FloatArray?>(nSeg) { null }
-                val ellipses = Array<EllipseParams?>(nSeg) { null }
+                val segMasks = SegMaskWindow()
+                val ellipses = ArrayList<EllipseParams?>()
                 val origDisp = ArrayList<File>()
                 val lensCrops = ArrayList<File>()
                 val clsProbs = ArrayList<Float>()
                 val pending = ArrayDeque<PendingFrame>()
+
+                fun putEllipse(index: Int, params: EllipseParams?) {
+                    while (ellipses.size <= index) ellipses.add(null)
+                    ellipses[index] = params
+                }
 
                 fun processCls(frame: PendingFrame) {
                     try {
                         val idx = frame.index
                         val tSec = idx / fps
                         var t = System.nanoTime()
-                        val k = (idx / segStep).toInt().coerceAtMost(nSeg - 1)
-                        val k1 = (k + 1).coerceAtMost(nSeg - 1)
+                        val k = (idx / segStep).toInt()
+                        val k1 = k + 1
                         val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
-                        val p0 = probHalf[k]!!
-                        val p1 = if (a == 0f) p0 else probHalf[k1]!!
-                        val interp = FloatArray(halfH * halfW)
-                        for (j in interp.indices) interp[j] = (1 - a) * p0[j] + a * p1[j]
-                        acc("mask interp 5->15fps", sums, counts, t)
+                        val p0 = segMasks.get(k)
+                        val p1 = if (a == 0f) p0 else segMasks.get(k1)
+                        val interp = if (a == 0f) p0 else FloatArray(maskH * maskW) { j ->
+                            (1 - a) * p0[j] + a * p1[j]
+                        }
+                        acc("mask interp @${maskW}x${maskH}", sums, counts, t)
 
                         t = System.nanoTime()
-                        val halfMat = Mat(halfH, halfW, CvType.CV_32FC1)
+                        val nativeMat = Mat(maskH, maskW, CvType.CV_32FC1)
                         val probMat = Mat()
                         try {
-                            halfMat.put(0, 0, interp)
+                            nativeMat.put(0, 0, interp)
                             Imgproc.resize(
-                                halfMat, probMat, Size(workW.toDouble(), workH.toDouble())
+                                nativeMat, probMat, Size(workW.toDouble(), workH.toDouble())
                             )
                         } finally {
-                            halfMat.release()
+                            nativeMat.release()
                         }
                         val prediction = try {
                             val result = pipeline.lensPredictionFromProb(probMat)
                             if (a == 0f && idx % segStep == 0L) {
-                                ellipses[k] = result.params?.normalized(workW, workH)
+                                putEllipse(k, result.params?.normalized(workW, workH))
                             }
                             result
                         } finally {
@@ -384,8 +379,8 @@ class VideoActivity : AppCompatActivity() {
                             mask.release()
                         }
                     } catch (e: Throwable) {
-                        frameErrors++
                         AppLog.error("cls frame idx=${frame.index} failed", e)
+                        throw e
                     }
                 }
 
@@ -419,42 +414,42 @@ class VideoActivity : AppCompatActivity() {
                             work = pipeline.bitmapToBgr(square)
 
                             if (isSeg) {
-                                val k = (idx / segStep).toInt().coerceAtMost(nSeg - 1)
+                                val k = (idx / segStep).toInt()
                                 try {
                                     var t = System.nanoTime()
-                                    val frameProb = pipeline.segProbMat(work)
-                                    acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
+                                    val frameProb = pipeline.segProbMatNative(work)
+                                    acc("seg @${pipeline.segSize} (pad+ONNX)", sums, counts, t)
                                     t = System.nanoTime()
                                     try {
                                         if (!isCls) {
-                                            val params = pipeline.ellipseParamsFromProb(frameProb)
-                                            ellipses[k] = params?.normalized(
-                                                frameProb.cols(), frameProb.rows()
-                                            )
+                                            val workProb = Mat()
+                                            try {
+                                                Imgproc.resize(
+                                                    frameProb, workProb,
+                                                    Size(workW.toDouble(), workH.toDouble())
+                                                )
+                                                val params = pipeline.ellipseParamsFromProb(workProb)
+                                                putEllipse(
+                                                    k, params?.normalized(workW, workH)
+                                                )
+                                            } finally {
+                                                workProb.release()
+                                            }
                                         }
-                                        val halfMat = Mat()
-                                        try {
-                                            Imgproc.resize(
-                                                frameProb, halfMat,
-                                                Size(halfW.toDouble(), halfH.toDouble())
-                                            )
-                                            val pf = FloatArray(halfH * halfW)
-                                            halfMat.get(0, 0, pf)
-                                            probHalf[k] = pf
-                                        } finally {
-                                            halfMat.release()
-                                        }
+                                        require(
+                                            frameProb.rows() == maskH && frameProb.cols() == maskW
+                                        )
+                                        val pf = FloatArray(maskH * maskW)
+                                        frameProb.get(0, 0, pf)
+                                        segMasks.put(k, pf)
                                     } finally {
                                         frameProb.release()
                                     }
                                     acc("seg postproc->masks", sums, counts, t)
                                     AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
                                 } catch (e: Throwable) {
-                                    frameErrors++
                                     AppLog.error("seg frame idx=$idx failed", e)
-                                }
-                                if (probHalf[k] == null) {
-                                    probHalf[k] = FloatArray(halfH * halfW)
+                                    throw e
                                 }
                                 drainPending()
                                 runOnUiThread {
@@ -492,8 +487,8 @@ class VideoActivity : AppCompatActivity() {
                                 }
                             }
                         } catch (e: Throwable) {
-                            frameErrors++
                             AppLog.error("frame idx=$idx ptsUs=$ptsUs failed", e)
+                            throw e
                         } finally {
                             if (!workTransferred) work?.release()
                             if (square != null && square !== rotated) square.recycle()
@@ -501,21 +496,22 @@ class VideoActivity : AppCompatActivity() {
                         }
                     }
 
-                    for (k in 0 until nSeg) {
-                        if (probHalf[k] == null) {
-                            probHalf[k] = FloatArray(halfH * halfW)
-                        }
-                    }
                     drainPending()
-                    for (k in 0 until nSeg) probHalf[k] = null
                 } finally {
                     pending.forEach { it.bgrWork.release() }
+                    segMasks.clear()
+                }
+                if (clsProbs.isEmpty()) {
+                    throw IllegalStateException("no cls frames were produced")
+                }
+                if (ellipses.isEmpty()) {
+                    throw IllegalStateException("no seg annotations were produced")
                 }
                 AppLog.log(
                     "single pass done: decodedFrames=${decodeResult.decodedFrames} " +
                         "convertedFrames=${decodeResult.convertedFrames} " +
                         "decodeMs=${decodeResult.decodeMs} conversionMs=${decodeResult.conversionMs} " +
-                        "processed=${clsProbs.size} frameErrors=$frameErrors"
+                        "processed=${clsProbs.size} segSamples=${ellipses.size}"
                 )
                 sums["decode (MediaCodec sequential)"] = decodeResult.decodeMs.toDouble()
                 counts["decode (MediaCodec sequential)"] =
@@ -532,8 +528,8 @@ class VideoActivity : AppCompatActivity() {
                     val n = counts[lbl]!!
                     "$lbl:  mean %.2f ms  (n=$n)".format(s / n)
                 } + "\nfps=$fps  decoded=${decodeResult.decodedFrames}  converted=${decodeResult.convertedFrames}  " +
-                    "cls: ${clsProbs.size}/$nTotal (step=$step, ~${fps / step}fps)  " +
-                    "seg: $nSeg samples (segStep=$segStep, ~${fps / segStep}fps)  frameErrors=$frameErrors" +
+                    "cls: ${clsProbs.size} samples (step=$step, ~${fps / step}fps, expected=$nFrames)  " +
+                    "seg: ${ellipses.size} samples (segStep=$segStep, ~${fps / segStep}fps, expected=$nSeg)" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f
                     ) +
@@ -734,8 +730,6 @@ class VideoActivity : AppCompatActivity() {
 
     private companion object {
         const val MODEL_INPUT = 128
-        const val MAX_FRAMES = 900
-        const val MAX_SEG_FRAMES = 300
         const val PLAYBACK_SIZE = 512
         const val JPEG_QUALITY = 85
         const val DEFAULT_SEG_FPS_INDEX = 3

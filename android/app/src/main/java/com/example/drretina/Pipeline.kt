@@ -109,21 +109,41 @@ class Pipeline(private val context: Context) {
     /** Full seg forward on a BGR frame -> prob mask (CV_32FC1) at the frame's own h x w. */
     fun segProbMat(bgr: Mat): Mat {
         val (sq, yOff, xOff, side) = padToSquare(bgr)
-        val logits = try {
-            runOnnx(segSession, bgrToOnnxTensor(sq, segSize))
+        val probMat = try {
+            segProbSquare(sq)
         } finally {
             sq.release()
         }
-        val probMat = Mat(segSize, segSize, CvType.CV_32FC1)
         val full = Mat()
         try {
-            val prob = FloatArray(segSize * segSize) { i -> sigmoid(logits[i]) }
-            probMat.put(0, 0, prob)
             Imgproc.resize(probMat, full, Size(side.toDouble(), side.toDouble()))
             return full.submat(Rect(xOff, yOff, bgr.cols(), bgr.rows()))
         } finally {
             probMat.release()
             full.release()
+        }
+    }
+
+    fun segProbMatNative(bgrSquare: Mat): Mat {
+        require(bgrSquare.rows() == bgrSquare.cols()) { "native seg input must be square" }
+        val (sq, _, _, _) = padToSquare(bgrSquare)
+        try {
+            return segProbSquare(sq)
+        } finally {
+            sq.release()
+        }
+    }
+
+    private fun segProbSquare(sq: Mat): Mat {
+        val logits = runOnnx(segSession, bgrToOnnxTensor(sq, segSize))
+        val probMat = Mat(segSize, segSize, CvType.CV_32FC1)
+        try {
+            val prob = FloatArray(segSize * segSize) { i -> sigmoid(logits[i]) }
+            probMat.put(0, 0, prob)
+            return probMat
+        } catch (e: Throwable) {
+            probMat.release()
+            throw e
         }
     }
 
