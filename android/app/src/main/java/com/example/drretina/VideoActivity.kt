@@ -33,7 +33,7 @@ import kotlin.math.roundToInt
  * Single-video page (whole video; seg runs at 5 fps on every segStep-th frame, crop+cls
  * at 15 fps on every step-th frame with the seg mask interpolated 5->15 fps; playback in
  * real time at the original fps by holding each processed frame for step ticks):
- *   top card    : original video + interpolated seg mask overlay (original fps)
+ *   top card    : original video + interpolated ellipse overlay (original fps)
  *   middle card : LENS-cropped video (ellipse lens crop per processed frame)
  *   bottom card : informative-only clip (lens crops with cls prob >= selected threshold)
  *
@@ -48,12 +48,12 @@ import kotlin.math.roundToInt
  *
  * Seg runs every segStep-th frame. A cls frame between two seg frames waits in a short
  * queue until the next mask is available, then uses the same interpolation as the former
- * two-pass implementation: m(t) = (1-a)*p_k + a*p_{k+1}. Work-res masks are stored at
- * half resolution to bound memory on long videos.
+ * two-pass implementation: m(t) = (1-a)*p_k + a*p_{k+1}. Work-res probability masks are stored
+ * at half resolution only while extraction is running.
  *
- * The processed annotations and compressed frames are cached for this activity. Threshold and
- * playback-resolution changes rebuild playback without seg, cls, or another video decode; the
- * processing-fps controls are locked until another video is picked.
+ * Normalized ellipse parameters, cls probabilities, and compressed 512 px frames are cached for
+ * this activity. Threshold changes rebuild playback without seg, cls, or another video decode;
+ * the processing-fps controls are locked until another video is picked.
  */
 class VideoActivity : AppCompatActivity() {
 
@@ -69,7 +69,6 @@ class VideoActivity : AppCompatActivity() {
     private lateinit var imgVideoInfo: ImageView
     private lateinit var spinSegFps: Spinner
     private lateinit var spinClsFps: Spinner
-    private lateinit var spinPlaybackRes: Spinner
     private lateinit var spinThreshold: Spinner
 
     private val handler = Handler(Looper.getMainLooper())
@@ -82,14 +81,11 @@ class VideoActivity : AppCompatActivity() {
     private var annotationDir: File? = null
 
     /** Everything needed to replay without model inference or another video decode.
-     *  Compressed frames live in the app cache; masks and probabilities remain in memory. */
+     *  Compressed frames live in the app cache; ellipse parameters and probabilities remain in
+     *  memory. */
     private data class VideoResult(
         val origDisp: List<File>,
-        val origW: Int,
-        val origH: Int,
-        val probDisp: List<FloatArray>,
-        val probW: Int,
-        val probH: Int,
+        val ellipses: List<EllipseParams?>,
         val lensCrops: List<File>,
         val clsProbs: List<Float>,
         val fps: Float,
@@ -97,7 +93,6 @@ class VideoActivity : AppCompatActivity() {
         val segStep: Int,
         val summary: String,
         val threshold: Float,
-        val playbackSize: Int,
     ) {
         fun infoIndices(): List<Int> = PlaybackPolicy.informativeIndices(clsProbs, threshold)
     }
@@ -128,7 +123,6 @@ class VideoActivity : AppCompatActivity() {
         imgVideoInfo = findViewById(R.id.imgVideoInfo)
         spinSegFps = findViewById(R.id.spinSegFps)
         spinClsFps = findViewById(R.id.spinClsFps)
-        spinPlaybackRes = findViewById(R.id.spinPlaybackRes)
         spinThreshold = findViewById(R.id.spinThreshold)
         val fpsAdapter = ArrayAdapter.createFromResource(
             this, R.array.fps_options, android.R.layout.simple_spinner_item
@@ -137,27 +131,20 @@ class VideoActivity : AppCompatActivity() {
         spinClsFps.adapter = fpsAdapter
         spinSegFps.setSelection(DEFAULT_SEG_FPS_INDEX)
         spinClsFps.setSelection(DEFAULT_CLS_FPS_INDEX)
-        val resolutionAdapter = ArrayAdapter.createFromResource(
-            this, R.array.playback_resolution_options, android.R.layout.simple_spinner_item
-        ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
-        spinPlaybackRes.adapter = resolutionAdapter
-        spinPlaybackRes.setSelection(DEFAULT_PLAYBACK_RES_INDEX)
         val thresholdAdapter = ArrayAdapter.createFromResource(
             this, R.array.threshold_options, android.R.layout.simple_spinner_item
         ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
         spinThreshold.adapter = thresholdAdapter
         spinThreshold.setSelection(DEFAULT_THRESHOLD_INDEX)
-        val playbackListener = object : AdapterView.OnItemSelectedListener {
+        spinThreshold.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
                 parent: AdapterView<*>?, view: View?, position: Int, id: Long
             ) {
-                restartWithPlaybackParameters()
+                restartWithThreshold()
             }
 
             override fun onNothingSelected(parent: AdapterView<*>?) = Unit
         }
-        spinPlaybackRes.onItemSelectedListener = playbackListener
-        spinThreshold.onItemSelectedListener = playbackListener
 
         btnPickVideo.setOnClickListener {
             spinSegFps.isEnabled = true
@@ -222,7 +209,6 @@ class VideoActivity : AppCompatActivity() {
     private fun processVideo(uri: Uri) {
         val segFpsSel = (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         val clsFpsSel = (spinClsFps.selectedItem as String).toFloat().coerceAtLeast(1f)
-        val playbackSizeSel = (spinPlaybackRes.selectedItem as String).toInt()
         val thresholdSel = (spinThreshold.selectedItem as String).toFloat()
         stopPlayback()
         lastResult = null
@@ -259,7 +245,7 @@ class VideoActivity : AppCompatActivity() {
                 meta.release()
                 AppLog.log(
                     "metadata: durationMs=$durMs fps=$fps rotation=$rotation segFps=$segFpsSel " +
-                        "clsFps=$clsFpsSel playbackSize=$playbackSizeSel threshold=$thresholdSel"
+                        "clsFps=$clsFpsSel threshold=$thresholdSel"
                 )
                 val vinfo = SequentialVideoDecoder.probe(this, uri)
                 AppLog.log("track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} durationUs=${vinfo.durationUs}")
@@ -272,13 +258,11 @@ class VideoActivity : AppCompatActivity() {
                 val workW = workSide
                 val workH = workSide
                 val halfW = workSide / 2
-                val halfH = workSide / 2 // masks stored at half res (memory bound)
+                val halfH = workSide / 2 // interpolation masks stay at half res during extraction
                 val rotW = if (rotation % 180 != 0) fh else fw
                 val rotH = if (rotation % 180 != 0) fw else fh
-                val origDispW = STORE_DISP_W
-                val origDispH = (rotH * STORE_DISP_W.toDouble() / rotW).roundToInt().coerceAtLeast(1)
-                val probDispW = PROB_DISP_W
-                val probDispH = (rotH * PROB_DISP_W.toDouble() / rotW).roundToInt().coerceAtLeast(1)
+                val origDispW = PLAYBACK_SIZE
+                val origDispH = (rotH * PLAYBACK_SIZE.toDouble() / rotW).roundToInt().coerceAtLeast(1)
                 val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
                 val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
                 // cls is capped at MAX_FRAMES and seg at MAX_SEG_FRAMES on long videos
@@ -297,8 +281,8 @@ class VideoActivity : AppCompatActivity() {
                 val nSeg = (nTotal + segStep - 1) / segStep     // seg masks
                 AppLog.log(
                     "params: decode=${decodeW}x${decodeH} work=${workW}x${workH} " +
-                        "store=${origDispW}x${origDispH} prob=${probDispW}x${probDispH} " +
-                        "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep " +
+                        "playback=${origDispW}x${origDispH} model=${MODEL_INPUT}px " +
+                        "nTotal=$nTotal segStep=$segStep " +
                         "(~${fps / segStep}fps, nSeg=$nSeg) step=$step " +
                         "(~${fps / step}fps, nFrames=$nFrames)"
                 )
@@ -308,7 +292,7 @@ class VideoActivity : AppCompatActivity() {
                 var frameErrors = 0
 
                 val probHalf = Array<FloatArray?>(nSeg) { null }
-                val probDisp = Array<FloatArray?>(nSeg) { null }
+                val ellipses = Array<EllipseParams?>(nSeg) { null }
                 val origDisp = ArrayList<File>()
                 val lensCrops = ArrayList<File>()
                 val clsProbs = ArrayList<Float>()
@@ -339,11 +323,16 @@ class VideoActivity : AppCompatActivity() {
                         } finally {
                             halfMat.release()
                         }
-                        val mask = try {
-                            pipeline.ellipseMaskFromProb(probMat)
+                        val prediction = try {
+                            val result = pipeline.lensPredictionFromProb(probMat)
+                            if (a == 0f && idx % segStep == 0L) {
+                                ellipses[k] = result.params?.normalized(workW, workH)
+                            }
+                            result
                         } finally {
                             probMat.release()
                         }
+                        val mask = prediction.mask
                         acc("lens fit (CC+ellipse) per frame", sums, counts, t)
 
                         t = System.nanoTime()
@@ -353,7 +342,7 @@ class VideoActivity : AppCompatActivity() {
                             try {
                                 val cropBitmap = pipeline.bgrToBitmap(cropBgr)
                                 val scaledCrop = Bitmap.createScaledBitmap(
-                                    cropBitmap, STORE_CROP_DISP, STORE_CROP_DISP, true
+                                    cropBitmap, PLAYBACK_SIZE, PLAYBACK_SIZE, true
                                 )
                                 val lensFile = try {
                                     writeJpeg(
@@ -437,39 +426,22 @@ class VideoActivity : AppCompatActivity() {
                                     acc("seg @${pipeline.segSize} (pad+ONNX+resize)", sums, counts, t)
                                     t = System.nanoTime()
                                     try {
-                                        val sideDisp = minOf(probDispW, probDispH)
-                                        val sqMat = Mat()
-                                        val dpMat = Mat.zeros(probDispH, probDispW, CvType.CV_32FC1)
+                                        if (!isCls) {
+                                            val params = pipeline.ellipseParamsFromProb(frameProb)
+                                            ellipses[k] = params?.normalized(
+                                                frameProb.cols(), frameProb.rows()
+                                            )
+                                        }
                                         val halfMat = Mat()
                                         try {
-                                            Imgproc.resize(
-                                                frameProb, sqMat,
-                                                Size(sideDisp.toDouble(), sideDisp.toDouble())
-                                            )
-                                            val dpRoi = dpMat.submat(
-                                                (probDispH - sideDisp) / 2,
-                                                (probDispH + sideDisp) / 2,
-                                                (probDispW - sideDisp) / 2,
-                                                (probDispW + sideDisp) / 2
-                                            )
-                                            try {
-                                                sqMat.copyTo(dpRoi)
-                                            } finally {
-                                                dpRoi.release()
-                                            }
-                                            val dp = FloatArray(probDispH * probDispW)
-                                            dpMat.get(0, 0, dp)
                                             Imgproc.resize(
                                                 frameProb, halfMat,
                                                 Size(halfW.toDouble(), halfH.toDouble())
                                             )
                                             val pf = FloatArray(halfH * halfW)
                                             halfMat.get(0, 0, pf)
-                                            probDisp[k] = dp
                                             probHalf[k] = pf
                                         } finally {
-                                            sqMat.release()
-                                            dpMat.release()
                                             halfMat.release()
                                         }
                                     } finally {
@@ -483,7 +455,6 @@ class VideoActivity : AppCompatActivity() {
                                 }
                                 if (probHalf[k] == null) {
                                     probHalf[k] = FloatArray(halfH * halfW)
-                                    probDisp[k] = FloatArray(probDispH * probDispW)
                                 }
                                 drainPending()
                                 runOnUiThread {
@@ -533,10 +504,10 @@ class VideoActivity : AppCompatActivity() {
                     for (k in 0 until nSeg) {
                         if (probHalf[k] == null) {
                             probHalf[k] = FloatArray(halfH * halfW)
-                            probDisp[k] = FloatArray(probDispH * probDispW)
                         }
                     }
                     drainPending()
+                    for (k in 0 until nSeg) probHalf[k] = null
                 } finally {
                     pending.forEach { it.bgrWork.release() }
                 }
@@ -562,7 +533,7 @@ class VideoActivity : AppCompatActivity() {
                     "$lbl:  mean %.2f ms  (n=$n)".format(s / n)
                 } + "\nfps=$fps  decoded=${decodeResult.decodedFrames}  converted=${decodeResult.convertedFrames}  " +
                     "cls: ${clsProbs.size}/$nTotal (step=$step, ~${fps / step}fps)  " +
-                    "seg: $nSeg masks (segStep=$segStep, ~${fps / segStep}fps)  frameErrors=$frameErrors" +
+                    "seg: $nSeg samples (segStep=$segStep, ~${fps / segStep}fps)  frameErrors=$frameErrors" +
                     "\ncls prob:  mean %.3f  min %.3f  max %.3f".format(
                         meanCls, clsProbs.minOrNull() ?: 0f, clsProbs.maxOrNull() ?: 0f
                     ) +
@@ -570,10 +541,10 @@ class VideoActivity : AppCompatActivity() {
                     "\nprocessing total:  $wallMs ms" +
                     "\nlog: $logPath"
                 val result = VideoResult(
-                    origDisp, origDispW, origDispH,
-                    probDisp.map { it!! }, probDispW, probDispH,
+                    origDisp,
+                    ellipses.map { it },
                     lensCrops, clsProbs, fps, step, segStep, summary,
-                    thresholdSel, playbackSizeSel
+                    thresholdSel
                 )
                 lastResult = result
                 AppLog.log("summary: " + playbackSummary(result).replace("\n", " | "))
@@ -597,7 +568,7 @@ class VideoActivity : AppCompatActivity() {
     // ---------------------------------------------------------------- playback (replayable)
 
     /** Play the three videos in REAL TIME at the original fps: each processed frame is held
-     *  for `step` ticks, and the mask overlay morphs every tick between the per-frame masks. */
+     *  for `step` ticks, and the ellipse overlay morphs between adjacent seg samples. */
     private fun writeJpeg(bmp: Bitmap, file: File): File {
         FileOutputStream(file).use { out ->
             if (!bmp.compress(Bitmap.CompressFormat.JPEG, JPEG_QUALITY, out)) {
@@ -619,21 +590,20 @@ class VideoActivity : AppCompatActivity() {
         val informative = res.infoIndices()
         val total = res.clsProbs.size
         return res.summary +
-            "\nplayback: ${res.playbackSize}px  |  threshold: %.2f  |  informative: %d/%d (%.0f%%)".format(
+            "\nplayback: ${PLAYBACK_SIZE}px  |  threshold: %.2f  |  informative: %d/%d (%.0f%%)".format(
                 res.threshold, informative.size, total,
                 100.0 * informative.size / total.coerceAtLeast(1)
             )
     }
 
-    private fun restartWithPlaybackParameters() {
+    private fun restartWithThreshold() {
         val current = lastResult ?: return
         val threshold = (spinThreshold.selectedItem as? String)?.toFloatOrNull() ?: return
-        val playbackSize = (spinPlaybackRes.selectedItem as? String)?.toIntOrNull() ?: return
-        if (current.threshold == threshold && current.playbackSize == playbackSize) return
-        val updated = current.copy(threshold = threshold, playbackSize = playbackSize)
+        if (current.threshold == threshold) return
+        val updated = current.copy(threshold = threshold)
         lastResult = updated
         AppLog.log(
-            "reusing cached annotations: threshold=$threshold playbackSize=$playbackSize " +
+            "reusing cached annotations: threshold=$threshold " +
                 "informative=${updated.infoIndices().size} segRerun=false clsRerun=false decodeRerun=false"
         )
         try {
@@ -651,23 +621,9 @@ class VideoActivity : AppCompatActivity() {
         overlayRenderer = null
     }
 
-    private fun decodeScaledJpeg(
-        file: File,
-        sourceW: Int,
-        sourceH: Int,
-        targetW: Int,
-        targetH: Int,
-    ): Bitmap {
-        val bytes = file.readBytes()
-        val sampleSize = PlaybackPolicy.jpegSampleSize(sourceW, sourceH, targetW, targetH)
-        val options = BitmapFactory.Options().apply { inSampleSize = sampleSize }
-        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, options)
+    private fun decodeJpeg(file: File): Bitmap =
+        BitmapFactory.decodeFile(file.absolutePath)
             ?: throw IllegalStateException("could not decode cached JPEG")
-        if (decoded.width == targetW && decoded.height == targetH) return decoded
-        val scaled = Bitmap.createScaledBitmap(decoded, targetW, targetH, true)
-        if (scaled !== decoded) decoded.recycle()
-        return scaled
-    }
 
     private fun playVideo(res: VideoResult) {
         stopPlayback()
@@ -679,12 +635,10 @@ class VideoActivity : AppCompatActivity() {
         val nFrames = origDisp.size
         val step = res.step
         val nTicks = nFrames * step
-        val probDisp = res.probDisp
-        val nMasks = probDisp.size
+        val ellipses = res.ellipses
+        val nEllipses = ellipses.size
         val fps = res.fps
         val segStep = res.segStep
-        val dispW = res.playbackSize
-        val dispH = PlaybackPolicy.playbackHeight(res.origW, res.origH, dispW)
         val infoIdx = res.infoIndices()
         val renderer = OverlayRenderer(ContextCompat.getColor(this, R.color.mask_green))
         overlayRenderer = renderer
@@ -705,23 +659,18 @@ class VideoActivity : AppCompatActivity() {
                 override fun run() {
                     try {
                         val i = (tick / step).coerceAtMost(nFrames - 1)
-                        val k = (tick / segStep).coerceAtMost(nMasks - 1)
-                        val k1 = (k + 1).coerceAtMost(nMasks - 1)
+                        val k = (tick / segStep).coerceAtMost(nEllipses - 1)
+                        val k1 = (k + 1).coerceAtMost(nEllipses - 1)
                         val a = ((tick - k * segStep).toFloat() / segStep).coerceIn(0f, 1f)
                         if (i != curI) {
                             curOrig?.recycle()
                             curCrop?.recycle()
-                            curOrig = decodeScaledJpeg(
-                                origDisp[i], res.origW, res.origH, dispW, dispH
-                            )
-                            curCrop = decodeScaledJpeg(
-                                res.lensCrops[i], STORE_CROP_DISP, STORE_CROP_DISP,
-                                res.playbackSize, res.playbackSize
-                            )
+                            curOrig = decodeJpeg(origDisp[i])
+                            curCrop = decodeJpeg(res.lensCrops[i])
                             curI = i
                         }
                         val overlay = renderer.render(
-                            curOrig!!, probDisp[k], probDisp[k1], res.probW, res.probH, a
+                            curOrig!!, ellipses[k], ellipses[k1], a
                         )
                         imgVideoOrig.setImageBitmap(overlay)
                         imgVideoCrop.setImageBitmap(curCrop)
@@ -730,10 +679,7 @@ class VideoActivity : AppCompatActivity() {
                             val ii = infoIdx[infoPtr - 1]
                             if (ii != curInfoI) {
                                 curInfo?.recycle()
-                                curInfo = decodeScaledJpeg(
-                                    res.lensCrops[ii], STORE_CROP_DISP, STORE_CROP_DISP,
-                                    res.playbackSize, res.playbackSize
-                                )
+                                curInfo = decodeJpeg(res.lensCrops[ii])
                                 curInfoI = ii
                             }
                             imgVideoInfo.setImageBitmap(curInfo)
@@ -783,21 +729,17 @@ class VideoActivity : AppCompatActivity() {
         btnReplay.isEnabled = !busy && hasResult
         spinSegFps.isEnabled = PlaybackPolicy.processingFpsEnabled(busy, hasResult)
         spinClsFps.isEnabled = PlaybackPolicy.processingFpsEnabled(busy, hasResult)
-        spinPlaybackRes.isEnabled = PlaybackPolicy.playbackParametersEnabled(busy, hasResult)
-        spinThreshold.isEnabled = PlaybackPolicy.playbackParametersEnabled(busy, hasResult)
+        spinThreshold.isEnabled = PlaybackPolicy.thresholdEnabled(busy, hasResult)
     }
 
     private companion object {
         const val MODEL_INPUT = 128
         const val MAX_FRAMES = 900
         const val MAX_SEG_FRAMES = 300
-        const val STORE_CROP_DISP = 512
-        const val STORE_DISP_W = 512
-        const val PROB_DISP_W = 128
+        const val PLAYBACK_SIZE = 512
         const val JPEG_QUALITY = 85
         const val DEFAULT_SEG_FPS_INDEX = 3
         const val DEFAULT_CLS_FPS_INDEX = 5
-        const val DEFAULT_PLAYBACK_RES_INDEX = 0
         const val DEFAULT_THRESHOLD_INDEX = 9
     }
 }

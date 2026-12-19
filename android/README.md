@@ -105,30 +105,35 @@ directory from a freshly pulled clone (see Step 1).
      between seg samples wait in a short queue for the next mask, preserving the previous
      5→15 fps interpolation. `METADATA_KEY_VIDEO_ROTATION` is applied via `Matrix.postRotate`
      so portrait videos (coded landscape) show upright. Three synced videos play in **real
-     time at the original fps**: original + mask overlay, lens-cropped, and informative-only
+     time at the original fps**: original + ellipse overlay, lens-cropped, and informative-only
      lens crops. **Replay** re-plays the result. Long videos are capped at 300 seg masks and
      900 cls frames.
 
 ### Playback parameters and annotation reuse
 
-Before processing, four parameters are selectable: seg fps, cls fps, playback resolution
-(128/256/384/512 px), and informative-frame confidence threshold (0.05–0.95, default 0.50).
-A frame is informative when `clsProbability >= threshold`.
+Before processing, three parameters are selectable: seg fps, cls fps, and informative-frame
+confidence threshold (0.05–0.95, default 0.50). A frame is informative when
+`clsProbability >= threshold`.
 
-The processing pass caches the seg masks, every cls probability, and compressed original/lens
-frames for the current activity. Original and lens JPEGs are streamed to an app-cache directory at
-up to 512 px (quality 85), not retained as heap byte arrays; overlay masks remain at 128 px to bound
-memory. The source working resolution is unchanged; 512 px is a storage/playback cap, not a
-model-input increase. Playback reads and expands only the current JPEG files and reuses native
-OpenCV mats for mask interpolation and overlay rendering. The cache is deleted when a new video is
-processed or the activity is destroyed.
+The processing pass caches normalized ellipse parameters (center, full axis lengths, and angle),
+every cls probability, and compressed original/lens frames for the current activity. Original JPEGs
+are 512 px wide with native aspect ratio; lens JPEGs are 512×512 (quality 85). They are streamed to
+an app-cache directory, not retained as heap byte arrays. Playback always uses these 512 px images;
+this does not change the 128×128 model inputs or the source working resolution.
 
-After a result exists, seg/cls fps are locked. Threshold and resolution remain editable, including
-during playback, and changing either one restarts playback from the cached annotations with **no
-seg run, cls run, or original-video decode**. Picking another video unlocks the processing parameters
-and replaces the cache. This reuse lasts for the current activity and rebuilds the three playback
-views; it does not export an MP4 or persist annotations across app restarts. The summary
-reports the current threshold, informative count, and compressed JPEG storage size.
+Probability masks are resized to half resolution only for cls-mask interpolation during extraction.
+They are released before playback and are not part of the reusable result. The original-video
+overlay instead interpolates the cached ellipse parameters and maps them into the centered square
+region used for model input. Playback decodes only the current JPEG files and reuses native OpenCV
+mats for ellipse rendering. The cache is deleted when a new video is processed or the activity is
+destroyed.
+
+After a result exists, seg/cls fps are locked. The threshold remains editable, including during
+playback, and changing it restarts playback from the cached annotations with **no seg run, cls run,
+or original-video decode**. Picking another video unlocks the processing parameters and replaces
+the cache. This reuse lasts for the current activity and rebuilds the three playback views; it does
+not export an MP4 or persist annotations across app restarts. The summary reports the current
+threshold, informative count, and compressed JPEG storage size.
 
 ## Performance design and benchmark logs
 

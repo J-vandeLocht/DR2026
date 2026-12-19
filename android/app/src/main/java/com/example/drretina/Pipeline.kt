@@ -128,16 +128,35 @@ class Pipeline(private val context: Context) {
     }
 
     /** thr 0.5 -> largest connected component -> cv2.fitEllipse lens mask (CV_8UC1 0/1). */
-    fun ellipseMaskFromProb(frameProb: Mat): Mat {
+    fun ellipseMaskFromProb(frameProb: Mat): Mat = lensPredictionFromProb(frameProb).mask
+
+    fun lensPredictionFromProb(frameProb: Mat): LensPrediction {
+        val bin01 = probabilityToBin01(frameProb)
+        try {
+            return fitEllipseOnCcDetailed(bin01)
+        } finally {
+            bin01.release()
+        }
+    }
+
+    fun ellipseParamsFromProb(frameProb: Mat): EllipseParams? {
+        val prediction = lensPredictionFromProb(frameProb)
+        prediction.mask.release()
+        return prediction.params
+    }
+
+    private fun probabilityToBin01(frameProb: Mat): Mat {
         val bin = Mat()
         val bin01 = Mat()
+        var success = false
         try {
             Core.compare(frameProb, Scalar(0.5), bin, Core.CMP_GT)
             bin.convertTo(bin01, CvType.CV_8UC1, 1.0 / 255.0)
-            return fitEllipseOnCc(bin01)
+            success = true
+            return bin01
         } finally {
             bin.release()
-            bin01.release()
+            if (!success) bin01.release()
         }
     }
 
@@ -321,11 +340,15 @@ class Pipeline(private val context: Context) {
         }
     }
 
-    fun fitEllipseOnCc(bin01: Mat): Mat {
+    fun fitEllipseOnCc(bin01: Mat): Mat = fitEllipseOnCcDetailed(bin01).mask
+
+    data class LensPrediction(val mask: Mat, val params: EllipseParams?)
+
+    private fun fitEllipseOnCcDetailed(bin01: Mat): LensPrediction {
         val cc = largestCc(bin01)
         if (Core.countNonZero(cc) == 0) {
             cc.release()
-            return Mat.zeros(bin01.size(), CvType.CV_8UC1)
+            return LensPrediction(Mat.zeros(bin01.size(), CvType.CV_8UC1), null)
         }
         val contours = ArrayList<MatOfPoint>()
         val hierarchy = Mat()
@@ -336,7 +359,7 @@ class Pipeline(private val context: Context) {
             )
             if (contours.isEmpty()) {
                 keepCc = true
-                return cc
+                return LensPrediction(cc, null)
             }
             var contour = contours[0]
             var bestArea = Imgproc.contourArea(contour)
@@ -346,7 +369,7 @@ class Pipeline(private val context: Context) {
             }
             if (contour.total() < 5) {
                 keepCc = true
-                return cc
+                return LensPrediction(cc, null)
             }
             val contour2f = MatOfPoint2f(*contour.toArray())
             val ellipse = try {
@@ -367,7 +390,14 @@ class Pipeline(private val context: Context) {
                 ),
                 axes, ellipse.angle, 0.0, 360.0, Scalar(1.0), -1
             )
-            return out
+            val params = EllipseParams(
+                ellipse.center.x,
+                ellipse.center.y,
+                ellipse.size.width,
+                ellipse.size.height,
+                ellipse.angle,
+            ).canonicalized()
+            return LensPrediction(out, params)
         } finally {
             contours.forEach { it.release() }
             hierarchy.release()
