@@ -139,8 +139,9 @@ padded square with the interpolated ellipse overlay. The second clips the larger
 the saved ellipse and places the crop inside a **512×512** square black canvas at cls samples; the
 crop itself is not stretched to fit. The third holds the latest informative crop between informative
 samples. Playback uses Android Canvas for padding, ellipse drawing, clipping, cropping, and
-scaling rather than allocating full-frame OpenCV matrices. Rendering runs on a background decoder
-thread, while only view updates run on the UI thread.
+scaling rather than allocating full-frame OpenCV matrices. The decoder thread renders into a
+reusable worker bitmap. Under the playback lock, the UI thread copies it into a separate display
+bitmap before updating the views, so an `ImageView` never draws a bitmap being mutated by the decoder.
 
 After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
 another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces

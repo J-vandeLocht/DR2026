@@ -1,6 +1,7 @@
 package com.example.drretina
 
 import android.graphics.Bitmap
+import android.graphics.Canvas
 import android.graphics.Matrix
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -44,6 +45,8 @@ class VideoActivity : AppCompatActivity() {
     private var analysisThread: Thread? = null
     private var playbackThread: Thread? = null
     private var playbackRenderer: PlaybackFrameRenderer? = null
+    private var playbackDisplayCanvas: Canvas? = null
+    private var playbackDisplayBitmap: Bitmap? = null
     private var currentCrop: Bitmap? = null
     private var currentInfo: Bitmap? = null
     private val playbackLock = Any()
@@ -597,6 +600,10 @@ class VideoActivity : AppCompatActivity() {
             playbackRenderer?.release()
             playbackRenderer = null
         }
+        val oldDisplay = playbackDisplayBitmap
+        playbackDisplayCanvas?.setBitmap(null)
+        playbackDisplayCanvas = null
+        playbackDisplayBitmap = null
         val oldCrop = currentCrop
         val oldInfo = currentInfo
         currentCrop = null
@@ -606,6 +613,7 @@ class VideoActivity : AppCompatActivity() {
             imgVideoCrop.setImageDrawable(null)
             imgVideoInfo.setImageDrawable(null)
         }
+        oldDisplay?.recycle()
         oldCrop?.recycle()
         if (oldInfo != null && oldInfo !== oldCrop) oldInfo.recycle()
     }
@@ -633,6 +641,15 @@ class VideoActivity : AppCompatActivity() {
             playbackFailed(e)
             return
         }
+        val display = try {
+            Bitmap.createBitmap(PLAYBACK_SIZE, PLAYBACK_SIZE, Bitmap.Config.ARGB_8888)
+        } catch (e: Throwable) {
+            renderer.release()
+            playbackFailed(e)
+            return
+        }
+        playbackDisplayBitmap = display
+        playbackDisplayCanvas = Canvas(display)
         synchronized(playbackLock) {
             playbackRenderer = renderer
         }
@@ -745,7 +762,16 @@ class VideoActivity : AppCompatActivity() {
         cls: ClsPrediction?,
         threshold: Float,
     ) {
-        imgVideoOrig.setImageBitmap(frame.original)
+        val display = playbackDisplayBitmap
+        val displayCanvas = playbackDisplayCanvas
+        if (display == null || displayCanvas == null) {
+            frame.crop?.recycle()
+            return
+        }
+        synchronized(playbackLock) {
+            displayCanvas.drawBitmap(frame.original, 0f, 0f, null)
+        }
+        imgVideoOrig.setImageBitmap(display)
         val newCrop = frame.crop ?: return
         val oldCrop = currentCrop
         val oldInfo = currentInfo

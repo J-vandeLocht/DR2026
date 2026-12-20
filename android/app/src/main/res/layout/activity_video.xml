@@ -119,6 +119,7 @@
                 android:layout_marginTop="12dp"
                 android:max="100"
                 android:progress="0"
+                android:progressTint="@color/dark_blue"
                 android:visibility="gone" />
 
             <TextView
