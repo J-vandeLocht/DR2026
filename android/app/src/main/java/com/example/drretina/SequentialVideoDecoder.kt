@@ -21,8 +21,13 @@ import org.opencv.imgproc.Imgproc
  * so skipped frames still use the hardware decoder but do not allocate Bitmaps or enter OpenCV.
  * The callback receives a decoder-owned Bitmap that is recycled when the callback returns.
  *
- * Fail-fast policy: any unsupported format, layout, or timing anomaly raises a [VideoError]
- * immediately. No silent fallbacks — a wrong conversion is worse than a loud failure.
+ * YUV format support (all paths are explicitly logged — no silent fallbacks):
+ *   - NV12 / NV21 (semi-planar, pixelStride=2): fast path via cvtColorTwoPlane
+ *   - I420 / YV12 (fully planar, pixelStride=1): compatibility path via plane copy +
+ *     cvtColor — used by many older devices and some hardware decoders
+ *
+ * Fail-fast policy: unsupported formats, invalid dimensions, or timing anomalies
+ * raise a [VideoError] immediately. Supported fallbacks (e.g. I420) are logged.
  */
 class SequentialVideoDecoder(
     private val context: Context,
@@ -108,6 +113,9 @@ class SequentialVideoDecoder(
         }
     }
 
+    // Track which YUV conversion path is used so we log it once per decode session.
+    private var loggedYuvPath = false
+
     fun decode(
         outWidth: Int,
         outHeight: Int,
@@ -125,6 +133,7 @@ class SequentialVideoDecoder(
         var lastPtsUs = -1L
         var ptsDeltaUs = -1L
         var vfrDetected = false
+        loggedYuvPath = false
 
         try {
             extractor.setDataSource(context, uri, null)
@@ -138,9 +147,12 @@ class SequentialVideoDecoder(
             decoder = dec
             dec.configure(format, null, null, 0)
             dec.start()
+
+            // Log decoder details for compatibility debugging.
+            val codecName = try { dec.name } catch (_: Throwable) { "unknown" }
             AppLog.log(
-                "decoder started: $mime ${format.getInteger(MediaFormat.KEY_WIDTH)}x" +
-                    "${format.getInteger(MediaFormat.KEY_HEIGHT)}, buffer-mode output"
+                "decoder: name=$codecName mime=$mime " +
+                    "${format.getInteger(MediaFormat.KEY_WIDTH)}x${format.getInteger(MediaFormat.KEY_HEIGHT)}"
             )
 
             val info = MediaCodec.BufferInfo()
@@ -176,7 +188,12 @@ class SequentialVideoDecoder(
 
                 val outIdx = dec.dequeueOutputBuffer(info, TIMEOUT_US)
                 if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
-                    AppLog.log("decoder output format changed: ${dec.outputFormat}")
+                    val outFormat = dec.outputFormat
+                    AppLog.log("decoder output format changed: $outFormat")
+                    // Log color format if available — helps diagnose YUV layout issues.
+                    if (outFormat.containsKey(MediaFormat.KEY_COLOR_FORMAT)) {
+                        AppLog.log("decoder color format: ${outFormat.getInteger(MediaFormat.KEY_COLOR_FORMAT)}")
+                    }
                 } else if (outIdx >= 0) {
                     val eos = info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM != 0
                     if (info.size > 0) {
@@ -186,8 +203,6 @@ class SequentialVideoDecoder(
                         pendingIndex = index
 
                         // VFR detection: track PTS deltas across decoded frames.
-                        // After the first delta is established, any significant deviation
-                        // indicates variable frame rate, which we refuse to process.
                         if (lastPtsUs >= 0) {
                             val delta = pendingPtsUs - lastPtsUs
                             if (ptsDeltaUs < 0) {
@@ -280,39 +295,65 @@ class SequentialVideoDecoder(
         val uP = image.planes[1]
         val vP = image.planes[2]
 
-        // Fail fast: Y plane must be byte-packed (pixelStride == 1).
-        if (yP.pixelStride != 1) {
-            throw VideoError.UnsupportedYuvLayout(
-                "Y plane pixelStride=${yP.pixelStride}, expected 1"
-            )
-        }
-
         val yMat = Mat(h, w, CvType.CV_8UC1, yP.buffer, yP.rowStride.toLong())
         val rgba = Mat()
         try {
-            // Only semi-planar NV12/NV21 is supported. No planar I420 fallback —
-            // silently guessing the layout produces color-corrupted input.
-            if (uP.pixelStride != 2 || vP.pixelStride != 2) {
-                throw VideoError.UnsupportedYuvLayout(
-                    "U pixelStride=${uP.pixelStride}, V pixelStride=${vP.pixelStride}, " +
-                        "expected both=2 (semi-planar NV12/NV21)"
-                )
+            var converted = false
+
+            // Fast path: semi-planar NV12/NV21 (pixelStride=2, adjacent U/V planes).
+            // Used by most modern Qualcomm Adreno and ARM Mali decoders.
+            if (yP.pixelStride == 1 && uP.pixelStride == 2 && vP.pixelStride == 2) {
+                val uMat = Mat(h / 2, w / 2, CvType.CV_8UC2, uP.buffer, uP.rowStride.toLong())
+                val vMat = Mat(h / 2, w / 2, CvType.CV_8UC2, vP.buffer, vP.rowStride.toLong())
+                try {
+                    when (vMat.dataAddr() - uMat.dataAddr()) {
+                        1L -> {
+                            Imgproc.cvtColorTwoPlane(yMat, uMat, rgba, Imgproc.COLOR_YUV2RGBA_NV12)
+                            converted = true
+                            logYuvPathOnce("NV12 (semi-planar, fast path)")
+                        }
+                        -1L -> {
+                            Imgproc.cvtColorTwoPlane(yMat, vMat, rgba, Imgproc.COLOR_YUV2RGBA_NV21)
+                            converted = true
+                            logYuvPathOnce("NV21 (semi-planar, fast path)")
+                        }
+                    }
+                } finally {
+                    uMat.release()
+                    vMat.release()
+                }
             }
 
-            val uMat = Mat(h / 2, w / 2, CvType.CV_8UC2, uP.buffer, uP.rowStride.toLong())
-            val vMat = Mat(h / 2, w / 2, CvType.CV_8UC2, vP.buffer, vP.rowStride.toLong())
-            try {
-                when (vMat.dataAddr() - uMat.dataAddr()) {
-                    1L -> Imgproc.cvtColorTwoPlane(yMat, uMat, rgba, Imgproc.COLOR_YUV2RGBA_NV12)
-                    -1L -> Imgproc.cvtColorTwoPlane(yMat, vMat, rgba, Imgproc.COLOR_YUV2RGBA_NV21)
-                    else -> throw VideoError.UnsupportedYuvLayout(
-                        "U/V plane address delta=${vMat.dataAddr() - uMat.dataAddr()}, " +
-                            "expected +1 (NV12) or -1 (NV21). Planes are not adjacent."
+            // Compatibility path: fully planar I420/YV12 (pixelStride=1 for all planes).
+            // Used by many older devices, software decoders, and some MediaTek/Spreadtrum
+            // hardware. Copies each plane into a packed I420 buffer respecting
+            // rowStride and pixelStride, then converts via OpenCV.
+            if (!converted) {
+                val packed = ByteArray(w * h * 3 / 2)
+                var offset = copyPlane(yP, w, h, packed, 0)
+                offset = copyPlane(uP, w / 2, h / 2, packed, offset)
+                copyPlane(vP, w / 2, h / 2, packed, offset)
+                val yuv = Mat(h * 3 / 2, w, CvType.CV_8UC1)
+                try {
+                    yuv.put(0, 0, packed)
+                    Imgproc.cvtColor(yuv, rgba, Imgproc.COLOR_YUV2RGBA_I420)
+                    converted = true
+                    logYuvPathOnce(
+                        "I420 (planar, compatibility path) " +
+                            "yStride=${yP.rowStride} uStride=${uP.rowStride} vStride=${vP.rowStride} " +
+                            "yPix=${yP.pixelStride} uPix=${uP.pixelStride} vPix=${vP.pixelStride}"
                     )
+                } finally {
+                    yuv.release()
                 }
-            } finally {
-                uMat.release()
-                vMat.release()
+            }
+
+            if (!converted) {
+                throw VideoError.UnsupportedYuvLayout(
+                    "could not determine YUV layout: " +
+                        "yPix=${yP.pixelStride} uPix=${uP.pixelStride} vPix=${vP.pixelStride} " +
+                        "yStride=${yP.rowStride} uStride=${uP.rowStride} vStride=${vP.rowStride}"
+                )
             }
 
             val cropped = rgba.submat(Rect(crop.left, crop.top, crop.width(), crop.height()))
@@ -361,5 +402,44 @@ class SequentialVideoDecoder(
             rgba.release()
             yMat.release()
         }
+    }
+
+    private fun logYuvPathOnce(path: String) {
+        if (!loggedYuvPath) {
+            loggedYuvPath = true
+            if (path.contains("fast path")) {
+                AppLog.optimization("YUV conversion: $path")
+            } else {
+                AppLog.fallback("YUV conversion: $path")
+            }
+        }
+    }
+
+    /**
+     * Copies a YUV plane into a packed destination buffer, respecting rowStride and
+     * pixelStride. Handles both byte-packed (pixelStride=1) and strided layouts.
+     */
+    private fun copyPlane(
+        plane: Image.Plane,
+        width: Int,
+        height: Int,
+        destination: ByteArray,
+        initialOffset: Int,
+    ): Int {
+        val buffer = plane.buffer.duplicate()
+        var offset = initialOffset
+        for (row in 0 until height) {
+            val rowStart = row * plane.rowStride
+            if (plane.pixelStride == 1) {
+                buffer.position(rowStart)
+                buffer.get(destination, offset, width)
+            } else {
+                for (col in 0 until width) {
+                    destination[offset + col] = buffer.get(rowStart + col * plane.pixelStride)
+                }
+            }
+            offset += width
+        }
+        return offset
     }
 }

@@ -239,6 +239,33 @@ These optimizations introduce no quantization, model replacement, or input-resol
 
 This version introduces a **fail-fast, no-silent-fallback** policy. When something goes wrong,
 the app stops and shows a clear error instead of producing potentially incorrect results.
+Supported fallbacks (e.g. I420 planar YUV for older devices) are explicitly logged with
+`[FALLBACK]` tags — they are never silent.
+
+### YUV format support (older phones)
+
+The decoder supports both major YUV 4:2:0 layouts found on Android devices:
+
+| Format | Layout | Devices | Log tag |
+|---|---|---|---|
+| **NV12/NV21** | Semi-planar (Y + interleaved UV/VU) | Modern Qualcomm, ARM Mali, Google | `[OPTIMIZATION]` fast path |
+| **I420/YV12** | Fully planar (Y + U + V separate) | Older Samsung, MediaTek, Spreadtrum, software decoders | `[FALLBACK]` compatibility path |
+
+The I420 path copies each plane respecting `rowStride` and `pixelStride` into a packed
+buffer before conversion. This is the **same correct conversion** as the original code —
+it is now explicitly logged so you can see which path was taken on each device.
+
+### Logging categories
+
+Logs use categorized tags for easy filtering:
+
+- `[INFO]` — general progress and state
+- `[FALLBACK]` — a compatibility code path was used (e.g. I420 YUV, duration fallback, rotation default)
+- `[OPTIMIZATION]` — a fast path or optimization is active (e.g. NV12 YUV, int8 models, frame filtering)
+- `[ERROR]` — something went wrong
+
+Device info (manufacturer, model, SDK, ABI, hardware) is logged at the start of each run
+to help diagnose device-specific issues.
 
 ### What changed
 
@@ -246,13 +273,15 @@ the app stops and shows a clear error instead of producing potentially incorrect
 |---|---|---|
 | **FPS detection** | Fell back to 30fps if metadata unavailable | Fails with `FpsUnavailable` — no guessing |
 | **FPS cross-check** | None | Metadata FPS and track FPS must agree within 0.5 |
-| **YUV conversion** | NV12/NV21 detection + I420 planar fallback | Only NV12/NV21 semi-planar supported; fails on anything else |
+| **YUV conversion** | NV12/NV21 + I420 (silent) | NV12/NV21 (logged as OPTIMIZATION) + I420 (logged as FALLBACK) |
 | **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
+| **Model variant** | int8 preferred silently | int8 vs fp32 choice logged as OPTIMIZATION/INFO |
 | **Video length** | Unlimited | Max 300s / 9000 frames — fails with `VideoTooLong` |
 | **VFR videos** | Not detected | Detected via PTS delta analysis; fails with `VariableFrameRate` |
 | **Error handling** | `require()` / `IllegalStateException` crashes | Typed `VideoError` sealed class with user-friendly messages |
 | **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
 | **Log storage** | Public `Download/DRRetina/` (world-readable) | App-private `Android/data/.../files/logs/` |
+| **Log categories** | Plain text | Categorized: INFO / FALLBACK / OPTIMIZATION / ERROR |
 | **Config changes** | Activity destroyed on rotation, state lost | `configChanges` in manifest preserves state |
 | **Playback timing** | `Thread.sleep()` only | Sleep + busy-wait last ~1ms for tighter pacing |
 | **Release build** | `isMinifyEnabled = false` | ProGuard/R8 enabled with keep rules for ONNX/OpenCV |

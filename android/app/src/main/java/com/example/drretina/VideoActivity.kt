@@ -233,6 +233,9 @@ class VideoActivity : AppCompatActivity() {
 
                     val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
                         ?.toLongOrNull() ?: 0L
+                    if (durMs <= 0L) {
+                        AppLog.fallback("duration metadata unavailable from MediaMetadataRetriever")
+                    }
 
                     // FPS must be reliably known. No fallback to a guessed value —
                     // a wrong FPS silently produces incorrectly sampled frames.
@@ -241,10 +244,15 @@ class VideoActivity : AppCompatActivity() {
                     )
                     val fps = fpsStr?.toFloatOrNull()?.takeIf { it > 0f && it.isFinite() }
                         ?: throw VideoError.FpsUnavailable()
+                    AppLog.log("fps source: MediaMetadataRetriever METADATA_KEY_CAPTURE_FRAMERATE=$fps")
 
-                    val rotation = meta.extractMetadata(
+                    val rotationStr = meta.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
-                    )?.toIntOrNull() ?: 0
+                    )
+                    val rotation = rotationStr?.toIntOrNull() ?: 0
+                    if (rotationStr == null) {
+                        AppLog.fallback("rotation metadata unavailable, assuming 0 degrees")
+                    }
 
                     AppLog.log(
                         "metadata: durationMs=$durMs fps=$fps rotation=$rotation " +
@@ -268,6 +276,7 @@ class VideoActivity : AppCompatActivity() {
                             )
                         )
                     }
+                    AppLog.optimization("fps cross-check passed: metadata=$fps track=${vinfo.frameRate}")
 
                     val analysis = VideoGeometry.analysis(
                         vinfo.width, vinfo.height, rotation, MODEL_INPUT
@@ -302,7 +311,15 @@ class VideoActivity : AppCompatActivity() {
                     val playbackXOffset = (playbackPadSide - playbackFrameW) / 2
                     val playbackYOffset = (playbackPadSide - playbackFrameH) / 2
 
-                    val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
+                    val durationUs = if (vinfo.durationUs > 0L) {
+                        vinfo.durationUs
+                    } else {
+                        AppLog.fallback(
+                            "duration from MediaExtractor unavailable (${vinfo.durationUs}), " +
+                                "falling back to MediaMetadataRetriever (${durMs}ms)"
+                        )
+                        durMs * 1000L
+                    }
                     if (durationUs <= 0L) {
                         throw VideoError.AnalysisFailed(
                             IllegalStateException(
@@ -341,6 +358,10 @@ class VideoActivity : AppCompatActivity() {
                     val predictionsFile = File(dir, "predictions.csv")
                     val predictionWriter = PredictionCsvWriter(predictionsFile)
                     val segMasks = SegMaskWindow()
+                    AppLog.optimization(
+                        "seg mask window: retaining only 2 most recent ${pipeline.segSize}x${pipeline.segSize} " +
+                            "probability masks (~${2 * pipeline.segSize * pipeline.segSize * 4 / 1024} KiB)"
+                    )
                     val pending = ArrayDeque<PendingFrame>()
                     val sums = mutableMapOf<String, Double>()
                     val counts = mutableMapOf<String, Int>()
@@ -461,6 +482,11 @@ class VideoActivity : AppCompatActivity() {
 
                     val decodeResult: SequentialVideoDecoder.DecodeResult
                     try {
+                        AppLog.optimization(
+                            "analysis decode: ${decodeW}x${decodeH} square-padded, " +
+                                "frame filter segStep=$segStep step=$step " +
+                                "(skips YUV conversion for non-sampled frames)"
+                        )
                         decodeResult = SequentialVideoDecoder(this, uri).decode(
                             decodeW,
                             decodeH,
@@ -763,6 +789,9 @@ class VideoActivity : AppCompatActivity() {
                 var segPointer = 0
                 var playbackStartNs = 0L
                 val periodNs = (1_000_000_000L / res.fps).toLong().coerceAtLeast(1L)
+                AppLog.optimization(
+                    "playback pacing: sleep + busy-wait last 1ms (period=${periodNs / 1_000_000}ms @ ${res.fps}fps)"
+                )
                 SequentialVideoDecoder(this, res.uri).decode(
                     res.decodeW,
                     res.decodeH,

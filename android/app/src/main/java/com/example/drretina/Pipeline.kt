@@ -59,6 +59,7 @@ class Pipeline(private val context: Context) {
 
     fun loadModels(expectedInputSize: Int) {
         if (!OpenCVLoader.initDebug()) throw VideoError.OpenCVInitFailed()
+        AppLog.optimization("OpenCV native libraries loaded successfully")
         ortEnv = OrtEnvironment.getEnvironment()
 
         val segAsset = modelAsset("seg_fold_0.onnx")
@@ -68,6 +69,18 @@ class Pipeline(private val context: Context) {
         val assetList = context.assets.list("")?.toList() ?: emptyList()
         if (segAsset !in assetList) throw VideoError.ModelMissing(segAsset)
         if (clsAsset !in assetList) throw VideoError.ModelMissing(clsAsset)
+
+        // Log which model variants are being used (int8 quantized vs fp32).
+        if (segAsset.contains("_int8")) {
+            AppLog.optimization("seg model: using int8 quantized variant ($segAsset)")
+        } else {
+            AppLog.log("seg model: using fp32 variant ($segAsset) — no int8 variant found")
+        }
+        if (clsAsset.contains("_int8")) {
+            AppLog.optimization("cls model: using int8 quantized variant ($clsAsset)")
+        } else {
+            AppLog.log("cls model: using fp32 variant ($clsAsset) — no int8 variant found")
+        }
 
         segSession = ortEnv.createSession(assetFilePath(segAsset), OrtSession.SessionOptions())
         clsSession = ortEnv.createSession(assetFilePath(clsAsset), OrtSession.SessionOptions())
@@ -83,6 +96,7 @@ class Pipeline(private val context: Context) {
         if (clsSize != expectedInputSize) {
             throw VideoError.ModelInputMismatch("cls_fold_0.onnx", clsSize, expectedInputSize)
         }
+        AppLog.log("models loaded: seg=${segSize}px cls=${clsSize}px (expected ${expectedInputSize}px)")
     }
 
     fun loadedModelNames(): String =
