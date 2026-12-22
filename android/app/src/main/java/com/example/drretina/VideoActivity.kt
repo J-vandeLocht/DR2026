@@ -66,6 +66,9 @@ class VideoActivity : AppCompatActivity() {
     @Volatile
     private var annotationDir: File? = null
 
+    /** Guards against infinite recursion when programmatically updating fps spinners. */
+    private var updatingFpsSpinners = false
+
     private data class VideoResult(
         val uri: Uri,
         val predictionsFile: File,
@@ -120,6 +123,53 @@ class VideoActivity : AppCompatActivity() {
         spinClsFps.adapter = fpsAdapter
         spinSegFps.setSelection(DEFAULT_SEG_FPS_INDEX)
         spinClsFps.setSelection(DEFAULT_CLS_FPS_INDEX)
+
+        // ─── FPS slider coupling: enforce seg FPS <= cls FPS ───
+        // Seg masks are interpolated for cls frames, so seg must sample at the
+        // same or lower rate than cls. When one slider would violate this,
+        // the other slider jumps to maintain the invariant.
+        val fpsValues = resources.getStringArray(R.array.fps_options).map { it.toFloat() }
+
+        fun findFpsIndex(value: Float): Int =
+            fpsValues.indexOfFirst { it == value }.coerceAtLeast(0)
+
+        spinSegFps.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long
+            ) {
+                if (updatingFpsSpinners) return
+                val segFps = fpsValues[position]
+                val clsFps = fpsValues[spinClsFps.selectedItemPosition]
+                if (segFps > clsFps) {
+                    // Seg FPS exceeds cls FPS — raise cls to match seg.
+                    updatingFpsSpinners = true
+                    spinClsFps.setSelection(position)
+                    updatingFpsSpinners = false
+                    AppLog.log("fps coupling: seg=$segFps > cls=$clsFps, raised cls to $segFps")
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
+
+        spinClsFps.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long
+            ) {
+                if (updatingFpsSpinners) return
+                val clsFps = fpsValues[position]
+                val segFps = fpsValues[spinSegFps.selectedItemPosition]
+                if (clsFps < segFps) {
+                    // Cls FPS below seg FPS — lower seg to match cls.
+                    updatingFpsSpinners = true
+                    spinSegFps.setSelection(position)
+                    updatingFpsSpinners = false
+                    AppLog.log("fps coupling: cls=$clsFps < seg=$segFps, lowered seg to $clsFps")
+                }
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
 
         val thresholdAdapter = ArrayAdapter.createFromResource(
             this, R.array.threshold_options, android.R.layout.simple_spinner_item
@@ -198,6 +248,18 @@ class VideoActivity : AppCompatActivity() {
         val segFpsSel = (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         val clsFpsSel = (spinClsFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         val thresholdSel = (spinThreshold.selectedItem as String).toFloat()
+
+        // Validate: seg FPS must be <= cls FPS. The sliders enforce this, but
+        // validate here too as defense-in-depth. Seg masks are interpolated
+        // for cls frames — seg must sample at the same or lower rate.
+        if (segFpsSel > clsFpsSel) {
+            val error = VideoError.SegFpsExceedsClsFps(segFpsSel, clsFpsSel)
+            AppLog.error("fps validation failed", error)
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+            txtResult.text = error.message
+            return
+        }
+
         stopPlayback()
         lastResult = null
         clearAnnotationCache()
@@ -1039,10 +1101,22 @@ class VideoActivity : AppCompatActivity() {
      * between two consecutive seg frames. These frames hold BGR mats in memory
      * while waiting for the next seg mask.
      *
+     * Invariant: segStep >= clsStep (enforced by seg FPS <= cls FPS slider coupling).
+     * This means seg frames are less frequent than cls frames, and cls-only frames
+     * queue up between seg frames waiting for the next mask.
+     *
      * With segStep=6, clsStep=2: frames at idx%6==0 are seg+cls, idx%2==0 are cls.
      * Between seg frames (6 apart), cls-only frames are at +2, +4 → 2 pending max.
+     *
+     * Maximum possible with spinner options (seg=1fps, cls=30fps on 30fps video):
+     * segStep=30, clsStep=1 → 29 pending frames (~1.4 MiB).
      */
     private fun calculateMaxPending(segStep: Int, clsStep: Int): Int {
+        // Invariant: segStep >= clsStep (seg FPS <= cls FPS).
+        // If this is violated, the slider coupling or validation failed.
+        if (segStep < clsStep) {
+            AppLog.error("calculateMaxPending: segStep=$segStep < clsStep=$clsStep — invariant violated!")
+        }
         if (segStep <= clsStep) return 0  // every cls frame is also a seg frame
         var maxPending = 0
         var currentPending = 0

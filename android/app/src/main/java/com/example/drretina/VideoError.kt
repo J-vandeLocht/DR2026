@@ -116,6 +116,17 @@ sealed class VideoError(message: String, cause: Throwable? = null) : Exception(m
 
     class ActivityDestroyed : VideoError("Activity was destroyed during processing.")
 
+    class SegFpsExceedsClsFps(
+        segFps: Float,
+        clsFps: Float,
+    ) : VideoError(
+        "Seg FPS ($segFps) cannot be higher than cls FPS ($clsFps).\n" +
+            "Seg masks are interpolated for cls frames — seg must sample " +
+            "at the same or lower rate than cls.\n" +
+            "The sliders enforce this automatically, but if you see this " +
+            "error, please report it as a bug."
+    )
+
     // ─── Resource-related errors with remediation hints ───
 
     class PendingQueueOverflow(

@@ -142,6 +142,34 @@ class PendingQueueOverflow(VideoError):
             f"Try: lower cls FPS, raise seg FPS, or trim the video."
         )
 
+class SegFpsExceedsClsFps(VideoError):
+    def __init__(self, segFps, clsFps):
+        super().__init__(
+            f"Seg FPS ({segFps}) cannot be higher than cls FPS ({clsFps}). "
+            f"Seg masks are interpolated for cls frames."
+        )
+
+def validateFpsConstraint(segFps: float, clsFps: float) -> None:
+    """Mirror of the validation in VideoActivity.processVideo"""
+    if segFps > clsFps:
+        raise SegFpsExceedsClsFps(segFps, clsFps)
+
+def coupleFpsSliders(currentSeg: float, currentCls: float, changed: str, newValue: float) -> Tuple[float, float]:
+    """
+    Mirror of the slider coupling logic.
+    Returns (newSegFps, newClsFps) after enforcement.
+    """
+    fpsOptions = [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0]
+    if changed == "seg":
+        seg, cls = newValue, currentCls
+        if seg > cls:
+            cls = seg  # raise cls to match seg
+    else:
+        seg, cls = currentSeg, newValue
+        if cls < seg:
+            seg = cls  # lower seg to match cls
+    return seg, cls
+
 def calculateMaxPending(segStep: int, clsStep: int) -> int:
     """Mirror of VideoActivity.calculateMaxPending"""
     if segStep <= clsStep:
@@ -599,6 +627,105 @@ def _():
     assertEqual(checkPendingQueue(30, 1), 29)
     # 10min video would trigger soft warning but not block
     assertTrue(shouldWarnLongVideo(600.0, 18000))
+
+print("\n" + "=" * 70)
+print("FPS CONSTRAINT — seg FPS <= cls FPS")
+print("=" * 70)
+
+@test("Valid: seg=5, cls=15 -> OK")
+def _():
+    validateFpsConstraint(5.0, 15.0)  # no exception
+
+@test("Valid: seg=15, cls=15 -> OK (equal)")
+def _():
+    validateFpsConstraint(15.0, 15.0)
+
+@test("Valid: seg=1, cls=30 -> OK")
+def _():
+    validateFpsConstraint(1.0, 30.0)
+
+@test("Invalid: seg=15, cls=5 -> SegFpsExceedsClsFps")
+def _():
+    assertRaises(SegFpsExceedsClsFps, validateFpsConstraint, 15.0, 5.0)
+
+@test("Invalid: seg=30, cls=1 -> SegFpsExceedsClsFps")
+def _():
+    assertRaises(SegFpsExceedsClsFps, validateFpsConstraint, 30.0, 1.0)
+
+@test("Invalid: seg=10, cls=5 -> SegFpsExceedsClsFps")
+def _():
+    assertRaises(SegFpsExceedsClsFps, validateFpsConstraint, 10.0, 5.0)
+
+@test("Slider: seg=5, cls=15, user sets seg=15 -> cls jumps to 15")
+def _():
+    seg, cls = coupleFpsSliders(5.0, 15.0, "seg", 15.0)
+    assertEqual(seg, 15.0)
+    assertEqual(cls, 15.0)
+
+@test("Slider: seg=15, cls=15, user sets cls=5 -> seg jumps to 5")
+def _():
+    seg, cls = coupleFpsSliders(15.0, 15.0, "cls", 5.0)
+    assertEqual(seg, 5.0)
+    assertEqual(cls, 5.0)
+
+@test("Slider: seg=5, cls=15, user sets seg=10 -> no change (10 <= 15)")
+def _():
+    seg, cls = coupleFpsSliders(5.0, 15.0, "seg", 10.0)
+    assertEqual(seg, 10.0)
+    assertEqual(cls, 15.0)
+
+@test("Slider: seg=5, cls=15, user sets cls=10 -> no change (10 >= 5)")
+def _():
+    seg, cls = coupleFpsSliders(5.0, 15.0, "cls", 10.0)
+    assertEqual(seg, 5.0)
+    assertEqual(cls, 10.0)
+
+@test("Slider: seg=1, cls=30, user sets seg=30 -> cls jumps to 30 (already there)")
+def _():
+    seg, cls = coupleFpsSliders(1.0, 30.0, "seg", 30.0)
+    assertEqual(seg, 30.0)
+    assertEqual(cls, 30.0)
+
+@test("Slider: seg=30, cls=30, user sets cls=1 -> seg jumps to 1")
+def _():
+    seg, cls = coupleFpsSliders(30.0, 30.0, "cls", 1.0)
+    assertEqual(seg, 1.0)
+    assertEqual(cls, 1.0)
+
+@test("Slider: user sets cls=5, then seg=15 -> cls jumps to 15")
+def _():
+    # First: cls=5, seg=5 (coupled from previous)
+    seg, cls = coupleFpsSliders(15.0, 15.0, "cls", 5.0)
+    assertEqual(seg, 5.0)
+    assertEqual(cls, 5.0)
+    # Then: user sets seg=15 -> cls should jump to 15
+    seg, cls = coupleFpsSliders(seg, cls, "seg", 15.0)
+    assertEqual(seg, 15.0)
+    assertEqual(cls, 15.0)
+
+@test("Slider: user sets seg=15, then cls=5 -> seg jumps to 5")
+def _():
+    # First: seg=15, cls=15 (coupled from previous)
+    seg, cls = coupleFpsSliders(5.0, 5.0, "seg", 15.0)
+    assertEqual(seg, 15.0)
+    assertEqual(cls, 15.0)
+    # Then: user sets cls=5 -> seg should jump to 5
+    seg, cls = coupleFpsSliders(seg, cls, "cls", 5.0)
+    assertEqual(seg, 5.0)
+    assertEqual(cls, 5.0)
+
+@test("Invariant: after any slider change, seg <= cls always holds")
+def _():
+    fpsOptions = [1.0, 2.0, 3.0, 5.0, 10.0, 15.0, 30.0]
+    for initialSeg in fpsOptions:
+        for initialCls in fpsOptions:
+            if initialSeg > initialCls:
+                continue  # invalid initial state
+            for changed in ["seg", "cls"]:
+                for newValue in fpsOptions:
+                    seg, cls = coupleFpsSliders(initialSeg, initialCls, changed, newValue)
+                    assertTrue(seg <= cls, f"invairant broken: seg={seg} > cls={cls} "
+                              f"(initial={initialSeg}/{initialCls}, changed={changed}={newValue})")
 
 # ============================================================================
 # TESTS: VFR detection

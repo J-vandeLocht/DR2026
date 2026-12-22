@@ -71,7 +71,7 @@ VIDEOS = {
     "High fps 60fps 4min": {"w": 1920, "h": 1080, "fps": 60.0, "dur_s": 240, "rotation": 0},
     "VFR iPhone video": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 30, "rotation": 0, "vfr": True},
     "Max fps ratio (seg=1, cls=30)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 0, "seg_fps": 1, "cls_fps": 30},
-    "Hypothetical 120fps (seg=1, cls=30)": {"w": 1920, "h": 1080, "fps": 120.0, "dur_s": 30, "rotation": 0, "seg_fps": 1, "cls_fps": 30},
+    "Invalid fps (seg=30, cls=5)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 0, "seg_fps": 30, "cls_fps": 5},
 }
 
 def simulate(device_name, video_name):
@@ -103,12 +103,19 @@ def simulate(device_name, video_name):
     log("INFO", f"fps source: MediaMetadataRetriever={dev['fps_meta']}")
     log("OPTIMIZATION", f"fps cross-check passed: metadata={dev['fps_meta']} track={dev['fps_track']}")
 
+    # ─── FPS constraint: seg FPS <= cls FPS ───
+    segFpsSel = vid.get("seg_fps", 5.0)
+    clsFpsSel = vid.get("cls_fps", 15.0)
+
+    if segFpsSel > clsFpsSel:
+        log("ERROR", f"SegFpsExceedsClsFps: seg={segFpsSel} > cls={clsFpsSel}")
+        result(False, "FAILED — seg FPS cannot exceed cls FPS")
+        return
+
     # ─── Duration/length check — soft warning, not a hard block ───
     dur_us = vid["dur_s"] * 1_000_000
     nTotal = round(vid["dur_s"] * vid["fps"])
 
-    segFpsSel = vid.get("seg_fps", 5.0)
-    clsFpsSel = vid.get("cls_fps", 15.0)
     segStep = max(1, round(vid["fps"] / segFpsSel))
     clsStep = max(1, round(vid["fps"] / clsFpsSel))
 
@@ -223,11 +230,11 @@ simulate("Pixel 8 (modern Qualcomm)", "VFR iPhone video")
 # Scenario 12: Emulator with software decoder (I420)
 simulate("Emulator (software decoder)", "Fundus video 1080p 30s")
 
-# Scenario 13: Max fps ratio from spinner (seg=1, cls=30 on 30fps) → 29 pending, OK
+# Scenario 13: Max valid fps ratio (seg=1, cls=30 on 30fps) → 29 pending, OK
 simulate("Pixel 8 (modern Qualcomm)", "Max fps ratio (seg=1, cls=30)")
 
-# Scenario 14: Hypothetical 120fps source → segStep=120, clsStep=4 → 29 pending, still OK
-simulate("Pixel 8 (modern Qualcomm)", "Hypothetical 120fps (seg=1, cls=30)")
+# Scenario 14: Invalid fps (seg=30 > cls=5) → should FAIL with SegFpsExceedsClsFps
+simulate("Pixel 8 (modern Qualcomm)", "Invalid fps (seg=30, cls=5)")
 
 print(f"\n{C.BOLD}{'=' * 72}{C.RESET}")
 print(f"{C.BOLD}  Summary{C.RESET}")
@@ -239,5 +246,6 @@ print(f""
       f"  {C.RED}✗{C.RESET} Missing FPS metadata: fails loudly (no silent 30fps guess)\n"
       f"  {C.RED}✗{C.RESET} VFR videos: detected and rejected\n"
       f"  {C.RED}✗{C.RESET} FPS mismatch > 0.5: rejected (unreliable metadata)\n"
-      f"  {C.DIM}  Pending queue guard (64 frames) prevents OOM from extreme fps ratios\n"
+      f"  {C.RED}✗{C.RESET} seg FPS > cls FPS: rejected (breaks mask interpolation)\n"
+      f"  {C.DIM}  Slider coupling: seg and cls FPS spinners keep each other in check\n"
       f"  {C.DIM}  No hard duration limit — memory stays bounded by design.{C.RESET}\n")

@@ -273,6 +273,7 @@ to help diagnose device-specific issues.
 |---|---|---|
 | **FPS detection** | Fell back to 30fps if metadata unavailable | Fails with `FpsUnavailable` — no guessing |
 | **FPS cross-check** | None | Metadata FPS and track FPS must agree within 0.5 |
+| **FPS constraint** | None | seg FPS <= cls FPS enforced by slider coupling + validation |
 | **YUV conversion** | NV12/NV21 + I420 (silent) | NV12/NV21 (logged as OPTIMIZATION) + I420 (logged as FALLBACK) |
 | **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
 | **Model variant** | int8 preferred silently | int8 vs fp32 choice logged as OPTIMIZATION/INFO |
@@ -299,6 +300,8 @@ All failures are reported as `VideoError` subtypes with user-facing messages:
 - `FpsUnavailable` — frame rate cannot be determined reliably
 - `VariableFrameRate` — VFR detected, re-encode to CFR
 - `UnsupportedRotation` — rotation not a multiple of 90°
+- `SegFpsExceedsClsFps` — seg FPS > cls FPS (breaks mask interpolation);
+  sliders enforce seg FPS <= cls FPS automatically
 - `PendingQueueOverflow` — too many cls frames waiting for seg masks (seg FPS << cls FPS);
   suggests lowering cls FPS, raising seg FPS, or trimming the video
 - `OutOfMemoryDuringAnalysis` — OOM during processing; suggests lower fps, trimming,

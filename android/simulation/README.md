@@ -19,6 +19,7 @@ python3 device_lab.py     # 12 device/video scenario simulations with log output
 | **VideoGeometry** | 14 | Resolutions (2x2 to 4K), rotations (0/90/180/270/negative/360), invalid dims, odd rotations |
 | **PlaybackPolicy** | 15 | Frame stepping (1-60fps), sample counts, progress calculation, edge cases |
 | **Soft warning + pending queue** | 16 | No hard limit; 2min warning threshold; pending queue calculation; 64-frame safety limit |
+| **FPS constraint** | 15 | seg FPS <= cls FPS validation; slider coupling logic; exhaustive invariant check |
 | **VFR detection** | 8 | CFR passthrough, spike detection, drift tolerance, empty/single frame |
 | **YUV fallback** | 9 | NV12, NV21, I420, non-adjacent planes, mixed strides, device-specific profiles |
 | **SegMaskWindow** | 8 | Sequential puts, ring buffer eviction, out-of-order detection, clear |
@@ -47,8 +48,8 @@ exactly what the app would log:
 | 10 | Pixel 8 | 60fps 4min | SUCCESS — soft warning shown, processes |
 | 11 | Pixel 8 | VFR iPhone video | FAILED — VariableFrameRate |
 | 12 | Emulator (software I420) | 1080p 30s | SUCCESS — I420 fallback logged |
-| 13 | Pixel 8 | Max fps ratio (seg=1, cls=30) | SUCCESS — 29 pending frames (~1.4 MiB) |
-| 14 | Pixel 8 | Hypothetical 120fps source | SUCCESS — pending queue bounded |
+| 13 | Pixel 8 | Max valid fps ratio (seg=1, cls=30) | SUCCESS — 29 pending frames (~1.4 MiB) |
+| 14 | Pixel 8 | Invalid fps (seg=30, cls=5) | FAILED — SegFpsExceedsClsFps |
 
 ## Design philosophy verified
 
