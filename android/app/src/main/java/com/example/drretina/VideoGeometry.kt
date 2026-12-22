@@ -26,7 +26,9 @@ internal object VideoGeometry {
         targetWidth: Int,
         targetHeight: Int,
     ): ContentGeometry {
-        require(sourceWidth > 0 && sourceHeight > 0 && targetWidth > 0 && targetHeight > 0)
+        if (sourceWidth <= 0 || sourceHeight <= 0 || targetWidth <= 0 || targetHeight <= 0) {
+            throw VideoError.InvalidFrameDimensions(sourceWidth, sourceHeight)
+        }
         val scale = minOf(
             targetWidth.toDouble() / sourceWidth,
             targetHeight.toDouble() / sourceHeight,
@@ -35,7 +37,13 @@ internal object VideoGeometry {
         val height = (sourceHeight * scale).roundToInt().coerceAtLeast(1)
         val xOffset = (targetWidth - width) / 2
         val yOffset = (targetHeight - height) / 2
-        require(width <= targetWidth && height <= targetHeight)
+        if (width > targetWidth || height > targetHeight) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException(
+                    "fitInside produced ${width}x$height which exceeds target ${targetWidth}x$targetHeight"
+                )
+            )
+        }
         return ContentGeometry(width, height, xOffset, yOffset)
     }
 
@@ -45,9 +53,13 @@ internal object VideoGeometry {
         rotation: Int,
         modelSize: Int,
     ): AnalysisGeometry {
-        require(codedWidth > 0 && codedHeight > 0 && modelSize > 0)
+        if (codedWidth <= 0 || codedHeight <= 0 || modelSize <= 0) {
+            throw VideoError.InvalidFrameDimensions(codedWidth, codedHeight)
+        }
         val normalizedRotation = ((rotation % 360) + 360) % 360
-        require(normalizedRotation % 90 == 0) { "unsupported video rotation: $rotation" }
+        if (normalizedRotation % 90 != 0) {
+            throw VideoError.UnsupportedRotation(rotation)
+        }
         val decoded = fitInside(codedWidth, codedHeight, modelSize, modelSize)
         val content = when (normalizedRotation) {
             90 -> ContentGeometry(

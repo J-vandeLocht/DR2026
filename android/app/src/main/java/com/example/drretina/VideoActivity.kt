@@ -41,7 +41,10 @@ class VideoActivity : AppCompatActivity() {
 
     @Volatile
     private var playing = false
+
+    @Volatile
     private var lastResult: VideoResult? = null
+
     private var analysisThread: Thread? = null
     private var playbackThread: Thread? = null
     private var playbackRenderer: PlaybackFrameRenderer? = null
@@ -146,14 +149,18 @@ class VideoActivity : AppCompatActivity() {
 
         try {
             pipeline = Pipeline(this)
-            pipeline.loadModels()
-            pipeline.forceInputSize(MODEL_INPUT)
+            pipeline.loadModels(MODEL_INPUT)
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
+        } catch (e: VideoError) {
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+            txtResult.text = "Startup error: ${e.message}"
+            AppLog.error("startup failed", e)
         } catch (e: Exception) {
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
             txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
                 "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
+            AppLog.error("startup failed", e)
         }
     }
 
@@ -212,326 +219,412 @@ class VideoActivity : AppCompatActivity() {
             try {
                 val dir = File(cacheDir, "video_annotations/run_${System.nanoTime()}")
                 if (!dir.mkdirs() && !dir.isDirectory) {
-                    throw IllegalStateException("could not create $dir")
+                    throw VideoError.AnalysisFailed(
+                        IllegalStateException("could not create $dir")
+                    )
                 }
                 annotationDir = dir
                 AppLog.log("prediction cache: ${dir.absolutePath}")
 
+                // ---- Metadata extraction — fail fast on missing/unreliable values ----
                 val meta = MediaMetadataRetriever()
-                meta.setDataSource(this, uri)
-                val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
-                    ?.toLong() ?: 0L
-                val fps = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE)
-                    ?.toFloatOrNull()?.takeIf { it > 0f } ?: 30f
-                val rotation = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)
-                    ?.toIntOrNull() ?: 0
-                meta.release()
-                AppLog.log(
-                    "metadata: durationMs=$durMs fps=$fps rotation=$rotation segFps=$segFpsSel " +
-                        "clsFps=$clsFpsSel threshold=$thresholdSel"
-                )
+                try {
+                    meta.setDataSource(this, uri)
 
-                val vinfo = SequentialVideoDecoder.probe(this, uri)
-                AppLog.log(
-                    "track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} " +
-                        "durationUs=${vinfo.durationUs}"
-                )
-                val analysis = VideoGeometry.analysis(
-                    vinfo.width, vinfo.height, rotation, MODEL_INPUT
-                )
-                val decodeW = analysis.decodeW
-                val decodeH = analysis.decodeH
-                val frameW = analysis.frameW
-                val frameH = analysis.frameH
-                val padSide = analysis.padSide
-                val xOffset = analysis.xOffset
-                val yOffset = analysis.yOffset
-                val maskW = pipeline.segSize
-                val maskH = pipeline.segSize
-                require(padSide == maskW && padSide == maskH)
+                    val durMs = meta.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                        ?.toLongOrNull() ?: 0L
 
-                val playbackDecodeW = vinfo.width / 2
-                val playbackDecodeH = vinfo.height / 2
-                require(playbackDecodeW > 0 && playbackDecodeH > 0)
-                val playbackFrameW =
-                    if (rotation % 180 != 0) playbackDecodeH else playbackDecodeW
-                val playbackFrameH =
-                    if (rotation % 180 != 0) playbackDecodeW else playbackDecodeH
-                val playbackPadSide = maxOf(playbackFrameW, playbackFrameH)
-                val playbackXOffset = (playbackPadSide - playbackFrameW) / 2
-                val playbackYOffset = (playbackPadSide - playbackFrameH) / 2
-                val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
-                val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
-                val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
-                val segStep = PlaybackPolicy.processingStep(fps, segFpsSel)
-                val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
-                val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
-                AppLog.log(
-                    "params: analysisDecode=${decodeW}x${decodeH} " +
-                        "analysisFrame=${frameW}x${frameH} padded=${padSide}x${padSide} " +
-                        "offset=$xOffset,$yOffset playbackDecode=${playbackDecodeW}x${playbackDecodeH} " +
-                        "playbackPadded=${playbackPadSide}x${playbackPadSide} " +
-                        "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep " +
-                        "(~${fps / segStep}fps, expectedSeg=$nSeg) step=$step " +
-                        "(~${fps / step}fps, expectedCls=$nFrames)"
-                )
-
-                val predictionsFile = File(dir, "predictions.csv")
-                val predictionWriter = PredictionCsvWriter(predictionsFile)
-                val segMasks = SegMaskWindow()
-                val pending = ArrayDeque<PendingFrame>()
-                val sums = mutableMapOf<String, Double>()
-                val counts = mutableMapOf<String, Int>()
-                var segCount = 0
-                var clsCount = 0
-                var postedProgress = 0
-
-                fun postAnalysisProgress(percent: Int) {
-                    if (percent == postedProgress) return
-                    postedProgress = percent
-                    runOnUiThread {
-                        if (!destroyed && percent > analysisProgress.progress) {
-                            analysisProgress.progress = percent
-                        }
-                    }
-                }
-
-                fun updateAnalysisProgress() {
-                    postAnalysisProgress(
-                        PlaybackPolicy.extractionProgress(
-                            segCount,
-                            clsCount,
-                            nSeg,
-                            nFrames,
-                        )
+                    // FPS must be reliably known. No fallback to a guessed value —
+                    // a wrong FPS silently produces incorrectly sampled frames.
+                    val fpsStr = meta.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
                     )
-                }
+                    val fps = fpsStr?.toFloatOrNull()?.takeIf { it > 0f && it.isFinite() }
+                        ?: throw VideoError.FpsUnavailable()
 
-                fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
-                    ellipse?.normalized(padSide, padSide)
+                    val rotation = meta.extractMetadata(
+                        MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
+                    )?.toIntOrNull() ?: 0
 
-                fun processCls(frame: PendingFrame) {
-                    val idx = frame.index
-                    var t = System.nanoTime()
-                    val k = (idx / segStep).toInt()
-                    val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
-                    val p0 = segMasks.get(k)
-                    val p1 = if (a == 0f) p0 else segMasks.get(k + 1)
-                    val interp = if (a == 0f) p0 else FloatArray(maskH * maskW) { j ->
-                        (1 - a) * p0[j] + a * p1[j]
-                    }
-                    acc("mask interp @${maskW}x${maskH}", sums, counts, t)
+                    AppLog.log(
+                        "metadata: durationMs=$durMs fps=$fps rotation=$rotation " +
+                            "segFps=$segFpsSel clsFps=$clsFpsSel threshold=$thresholdSel"
+                    )
 
-                    t = System.nanoTime()
-                    val probabilityMat = Mat(maskH, maskW, CvType.CV_32FC1)
-                    val prediction = try {
-                        probabilityMat.put(0, 0, interp)
-                        pipeline.lensPredictionFromProb(probabilityMat)
-                    } finally {
-                        probabilityMat.release()
-                    }
-                    val mask = prediction.mask
-                    acc("lens fit (CC+ellipse) per frame", sums, counts, t)
+                    // ---- Probe the video track — validates mime, dimensions, fps ----
+                    val vinfo = SequentialVideoDecoder.probe(this, uri)
+                    AppLog.log(
+                        "track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} " +
+                            "durationUs=${vinfo.durationUs} frameRate=${vinfo.frameRate}"
+                    )
 
-                    try {
-                        val geometry = pipeline.cropGeometry(mask)
-                        val ellipse = prediction.params
-                        val hasLens = ellipse != null && geometry != null
-                        if (a == 0f && idx % segStep == 0L) {
-                            predictionWriter.writeSeg(
-                                SegPrediction(idx, frame.ptsUs, normalizeEllipse(ellipse))
+                    // Cross-check: metadata FPS and track FPS must agree within tolerance.
+                    // A mismatch indicates unreliable metadata — fail rather than guess.
+                    if (kotlin.math.abs(fps - vinfo.frameRate) > 0.5f) {
+                        throw VideoError.AnalysisFailed(
+                            IllegalStateException(
+                                "FPS mismatch: metadata=$fps, track=${vinfo.frameRate}. " +
+                                    "Cannot determine correct frame rate."
                             )
-                            segCount++
+                        )
+                    }
+
+                    val analysis = VideoGeometry.analysis(
+                        vinfo.width, vinfo.height, rotation, MODEL_INPUT
+                    )
+                    val decodeW = analysis.decodeW
+                    val decodeH = analysis.decodeH
+                    val frameW = analysis.frameW
+                    val frameH = analysis.frameH
+                    val padSide = analysis.padSide
+                    val xOffset = analysis.xOffset
+                    val yOffset = analysis.yOffset
+                    val maskW = pipeline.segSize
+                    val maskH = pipeline.segSize
+                    if (padSide != maskW || padSide != maskH) {
+                        throw VideoError.AnalysisFailed(
+                            IllegalStateException(
+                                "Geometry mismatch: padSide=$padSide but model mask is ${maskW}x$maskH"
+                            )
+                        )
+                    }
+
+                    val playbackDecodeW = vinfo.width / 2
+                    val playbackDecodeH = vinfo.height / 2
+                    if (playbackDecodeW <= 0 || playbackDecodeH <= 0) {
+                        throw VideoError.InvalidFrameDimensions(vinfo.width, vinfo.height)
+                    }
+                    val playbackFrameW =
+                        if (rotation % 180 != 0) playbackDecodeH else playbackDecodeW
+                    val playbackFrameH =
+                        if (rotation % 180 != 0) playbackDecodeW else playbackDecodeH
+                    val playbackPadSide = maxOf(playbackFrameW, playbackFrameH)
+                    val playbackXOffset = (playbackPadSide - playbackFrameW) / 2
+                    val playbackYOffset = (playbackPadSide - playbackFrameH) / 2
+
+                    val durationUs = vinfo.durationUs.takeIf { it > 0L } ?: (durMs * 1000L)
+                    if (durationUs <= 0L) {
+                        throw VideoError.AnalysisFailed(
+                            IllegalStateException(
+                                "Cannot determine video duration (extractor=${vinfo.durationUs}, metadata=${durMs}ms)"
+                            )
+                        )
+                    }
+
+                    val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
+
+                    // ---- Video length limit — reject excessive durations upfront ----
+                    val durationSec = durationUs / 1_000_000.0
+                    if (durationSec > MAX_DURATION_SEC || nTotal > MAX_FRAMES) {
+                        throw VideoError.VideoTooLong(
+                            durationSec,
+                            MAX_DURATION_SEC,
+                            nTotal,
+                            MAX_FRAMES,
+                        )
+                    }
+
+                    val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
+                    val segStep = PlaybackPolicy.processingStep(fps, segFpsSel)
+                    val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
+                    val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
+                    AppLog.log(
+                        "params: analysisDecode=${decodeW}x${decodeH} " +
+                            "analysisFrame=${frameW}x${frameH} padded=${padSide}x${padSide} " +
+                            "offset=$xOffset,$yOffset playbackDecode=${playbackDecodeW}x${playbackDecodeH} " +
+                            "playbackPadded=${playbackPadSide}x${playbackPadSide} " +
+                            "model=${MODEL_INPUT}px nTotal=$nTotal segStep=$segStep " +
+                            "(~${fps / segStep}fps, expectedSeg=$nSeg) step=$step " +
+                            "(~${fps / step}fps, expectedCls=$nFrames)"
+                    )
+
+                    val predictionsFile = File(dir, "predictions.csv")
+                    val predictionWriter = PredictionCsvWriter(predictionsFile)
+                    val segMasks = SegMaskWindow()
+                    val pending = ArrayDeque<PendingFrame>()
+                    val sums = mutableMapOf<String, Double>()
+                    val counts = mutableMapOf<String, Int>()
+                    var segCount = 0
+                    var clsCount = 0
+                    var postedProgress = 0
+
+                    fun postAnalysisProgress(percent: Int) {
+                        if (percent == postedProgress) return
+                        postedProgress = percent
+                        runOnUiThread {
+                            if (!destroyed && percent > analysisProgress.progress) {
+                                analysisProgress.progress = percent
+                            }
                         }
+                    }
+
+                    fun updateAnalysisProgress() {
+                        postAnalysisProgress(
+                            PlaybackPolicy.extractionProgress(
+                                segCount,
+                                clsCount,
+                                nSeg,
+                                nFrames,
+                            )
+                        )
+                    }
+
+                    fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
+                        ellipse?.normalized(padSide, padSide)
+
+                    fun processCls(frame: PendingFrame) {
+                        val idx = frame.index
+                        var t = System.nanoTime()
+                        val k = (idx / segStep).toInt()
+                        val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
+                        val p0 = segMasks.get(k)
+                        val p1 = if (a == 0f) p0 else segMasks.get(k + 1)
+                        val interp = if (a == 0f) p0 else FloatArray(maskH * maskW) { j ->
+                            (1 - a) * p0[j] + a * p1[j]
+                        }
+                        acc("mask interp @${maskW}x${maskH}", sums, counts, t)
 
                         t = System.nanoTime()
-                        val probability = if (hasLens) {
-                            val crop = pipeline.cropFromMask(frame.bgrWork, mask, geometry!!)
-                            try {
-                                val value = pipeline.clsProb(crop)
-                                acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
-                                value
-                            } finally {
-                                crop.release()
-                            }
-                        } else {
-                            0f
-                        }
-                        val normalizedCrop = if (hasLens) {
-                            NormalizedCrop(
-                                geometry!!.centerX / padSide,
-                                geometry.centerY / padSide,
-                                geometry.size.toDouble() / padSide,
-                            )
-                        } else {
-                            null
-                        }
-                        predictionWriter.writeCls(
-                            ClsPrediction(
-                                idx,
-                                frame.ptsUs,
-                                if (hasLens) normalizeEllipse(ellipse) else null,
-                                normalizedCrop,
-                                probability,
-                            )
-                        )
-                        clsCount++
-                        AppLog.log(
-                            "frame idx=$idx ptsUs=${frame.ptsUs} cls=$probability " +
-                                "lens=$hasLens elapsed=${elapsedS()}s"
-                        )
-                        updateAnalysisProgress()
-                    } finally {
-                        mask.release()
-                    }
-                }
-
-                fun drainPending() {
-                    while (pending.isNotEmpty()) {
-                        val frame = pending.removeFirst()
-                        try {
-                            processCls(frame)
+                        val probabilityMat = Mat(maskH, maskW, CvType.CV_32FC1)
+                        val prediction = try {
+                            probabilityMat.put(0, 0, interp)
+                            pipeline.lensPredictionFromProb(probabilityMat)
                         } finally {
-                            frame.bgrWork.release()
+                            probabilityMat.release()
                         }
-                    }
-                }
+                        val mask = prediction.mask
+                        acc("lens fit (CC+ellipse) per frame", sums, counts, t)
 
-                val decodeResult: SequentialVideoDecoder.DecodeResult
-                try {
-                    decodeResult = SequentialVideoDecoder(this, uri).decode(
-                        decodeW,
-                        decodeH,
-                        frameFilter = { _, idx -> idx % segStep == 0L || idx % step == 0L },
-                        squarePadding = true,
-                        shouldCancel = { destroyed },
-                    ) { raw, ptsUs, idx ->
-                        val isSeg = idx % segStep == 0L
-                        val isCls = idx % step == 0L
-                        var rotated: Bitmap? = null
-                        var work: Mat? = null
-                        var workTransferred = false
                         try {
-                            rotated = orient(raw, rotation)
-                            work = pipeline.bitmapToBgr(rotated)
-                            require(work.rows() == padSide && work.cols() == padSide) {
-                                "Analysis decoder must return ${padSide}x${padSide} frames"
+                            val geometry = pipeline.cropGeometry(mask)
+                            val ellipse = prediction.params
+                            val hasLens = ellipse != null && geometry != null
+                            if (a == 0f && idx % segStep == 0L) {
+                                predictionWriter.writeSeg(
+                                    SegPrediction(idx, frame.ptsUs, normalizeEllipse(ellipse))
+                                )
+                                segCount++
                             }
 
-                            if (isSeg) {
-                                val k = (idx / segStep).toInt()
-                                var t = System.nanoTime()
-                                val frameProb = pipeline.segProbModelInput(work)
-                                acc("seg @${pipeline.segSize} (ONNX)", sums, counts, t)
-                                t = System.nanoTime()
+                            t = System.nanoTime()
+                            val probability = if (hasLens) {
+                                val crop = pipeline.cropFromMask(frame.bgrWork, mask, geometry!!)
                                 try {
-                                    if (!isCls) {
-                                        val ellipse = pipeline.ellipseParamsFromProb(frameProb)
-                                        predictionWriter.writeSeg(
-                                            SegPrediction(idx, ptsUs, normalizeEllipse(ellipse))
-                                        )
-                                        segCount++
-                                        updateAnalysisProgress()
-                                    }
-                                    require(
-                                        frameProb.rows() == maskH && frameProb.cols() == maskW
-                                    )
-                                    val probabilities = FloatArray(maskH * maskW)
-                                    frameProb.get(0, 0, probabilities)
-                                    segMasks.put(k, probabilities)
+                                    val value = pipeline.clsProb(crop)
+                                    acc("cls @${pipeline.clsSize} (CLAHE+ONNX) per frame", sums, counts, t)
+                                    value
                                 } finally {
-                                    frameProb.release()
+                                    crop.release()
                                 }
-                                acc("seg postproc->predictions", sums, counts, t)
-                                AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
-                                drainPending()
+                            } else {
+                                0f
                             }
-
-                            if (isCls) {
-                                val frame = PendingFrame(idx, ptsUs, work)
-                                if (isSeg) {
-                                    processCls(frame)
-                                } else {
-                                    pending.addLast(frame)
-                                    workTransferred = true
-                                }
+                            val normalizedCrop = if (hasLens) {
+                                NormalizedCrop(
+                                    geometry!!.centerX / padSide,
+                                    geometry.centerY / padSide,
+                                    geometry.size.toDouble() / padSide,
+                                )
+                            } else {
+                                null
                             }
-                        } catch (e: Throwable) {
-                            AppLog.error("frame idx=$idx ptsUs=$ptsUs failed", e)
-                            throw e
+                            predictionWriter.writeCls(
+                                ClsPrediction(
+                                    idx,
+                                    frame.ptsUs,
+                                    if (hasLens) normalizeEllipse(ellipse) else null,
+                                    normalizedCrop,
+                                    probability,
+                                )
+                            )
+                            clsCount++
+                            AppLog.log(
+                                "frame idx=$idx ptsUs=${frame.ptsUs} cls=$probability " +
+                                    "lens=$hasLens elapsed=${elapsedS()}s"
+                            )
+                            updateAnalysisProgress()
                         } finally {
-                            if (!workTransferred) work?.release()
-                            if (rotated != null && rotated !== raw) rotated.recycle()
+                            mask.release()
                         }
                     }
-                    drainPending()
+
+                    fun drainPending() {
+                        while (pending.isNotEmpty()) {
+                            val frame = pending.removeFirst()
+                            try {
+                                processCls(frame)
+                            } finally {
+                                frame.bgrWork.release()
+                            }
+                        }
+                    }
+
+                    val decodeResult: SequentialVideoDecoder.DecodeResult
+                    try {
+                        decodeResult = SequentialVideoDecoder(this, uri).decode(
+                            decodeW,
+                            decodeH,
+                            frameFilter = { _, idx -> idx % segStep == 0L || idx % step == 0L },
+                            squarePadding = true,
+                            shouldCancel = { destroyed },
+                        ) { raw, ptsUs, idx ->
+                            val isSeg = idx % segStep == 0L
+                            val isCls = idx % step == 0L
+                            var rotated: Bitmap? = null
+                            var work: Mat? = null
+                            var workTransferred = false
+                            try {
+                                rotated = orient(raw, rotation)
+                                work = pipeline.bitmapToBgr(rotated)
+                                if (work.rows() != padSide || work.cols() != padSide) {
+                                    throw VideoError.AnalysisFailed(
+                                        IllegalStateException(
+                                            "Analysis decoder returned ${work.cols()}x${work.rows()} " +
+                                                "frame, expected ${padSide}x$padSide"
+                                        )
+                                    )
+                                }
+
+                                if (isSeg) {
+                                    val k = (idx / segStep).toInt()
+                                    var t = System.nanoTime()
+                                    val frameProb = pipeline.segProbModelInput(work)
+                                    acc("seg @${pipeline.segSize} (ONNX)", sums, counts, t)
+                                    t = System.nanoTime()
+                                    try {
+                                        if (!isCls) {
+                                            val ellipse = pipeline.ellipseParamsFromProb(frameProb)
+                                            predictionWriter.writeSeg(
+                                                SegPrediction(idx, ptsUs, normalizeEllipse(ellipse))
+                                            )
+                                            segCount++
+                                            updateAnalysisProgress()
+                                        }
+                                        if (frameProb.rows() != maskH || frameProb.cols() != maskW) {
+                                            throw VideoError.AnalysisFailed(
+                                                IllegalStateException(
+                                                    "Seg probability mask is ${frameProb.cols()}x${frameProb.rows()}, " +
+                                                        "expected ${maskW}x$maskH"
+                                                )
+                                            )
+                                        }
+                                        val probabilities = FloatArray(maskH * maskW)
+                                        frameProb.get(0, 0, probabilities)
+                                        segMasks.put(k, probabilities)
+                                    } finally {
+                                        frameProb.release()
+                                    }
+                                    acc("seg postproc->predictions", sums, counts, t)
+                                    AppLog.log("seg k=$k idx=$idx done, elapsed=${elapsedS()}s")
+                                    drainPending()
+                                }
+
+                                if (isCls) {
+                                    val frame = PendingFrame(idx, ptsUs, work)
+                                    if (isSeg) {
+                                        processCls(frame)
+                                    } else {
+                                        pending.addLast(frame)
+                                        workTransferred = true
+                                    }
+                                }
+                            } catch (e: Throwable) {
+                                AppLog.error("frame idx=$idx ptsUs=$ptsUs failed", e)
+                                throw e
+                            } finally {
+                                if (!workTransferred) work?.release()
+                                if (rotated != null && rotated !== raw) rotated.recycle()
+                            }
+                        }
+                        drainPending()
+                    } finally {
+                        pending.forEach { it.bgrWork.release() }
+                        segMasks.clear()
+                        predictionWriter.close()
+                    }
+
+                    if (destroyed) return@Thread
+                    if (segCount == 0 || clsCount == 0) {
+                        throw VideoError.NoPredictionsProduced()
+                    }
+                    val predictions = PredictionCsvReader.read(predictionsFile)
+                    if (predictions.seg.size != segCount || predictions.cls.size != clsCount) {
+                        throw VideoError.PredictionCountMismatch(
+                            segCount, predictions.seg.size,
+                            clsCount, predictions.cls.size,
+                        )
+                    }
+                    postAnalysisProgress(100)
+                    AppLog.log(
+                        "analysis done: decodedFrames=${decodeResult.decodedFrames} " +
+                            "convertedFrames=${decodeResult.convertedFrames} " +
+                            "decodeMs=${decodeResult.decodeMs} " +
+                            "conversionMs=${decodeResult.conversionMs} " +
+                            "seg=${predictions.seg.size} cls=${predictions.cls.size}"
+                    )
+                    sums["decode (MediaCodec sequential)"] = decodeResult.decodeMs.toDouble()
+                    counts["decode (MediaCodec sequential)"] =
+                        decodeResult.decodedFrames.toInt().coerceAtLeast(1)
+                    sums["YUV->RGBA + scale"] = decodeResult.conversionMs.toDouble()
+                    counts["YUV->RGBA + scale"] =
+                        decodeResult.convertedFrames.toInt().coerceAtLeast(1)
+
+                    val wallMs = (System.nanoTime() - wall0) / 1_000_000
+                    val probabilities = predictions.cls.map { it.probability }
+                    val meanCls = probabilities.average()
+                    val summary = sums.entries.joinToString("\n") { (label, sum) ->
+                        val count = counts[label]!!
+                        "$label:  mean %.2f ms  (n=$count)".format(sum / count)
+                    } + "\nfps=$fps decoded=${decodeResult.decodedFrames} " +
+                        "converted=${decodeResult.convertedFrames} " +
+                        "cls=${predictions.cls.size} (step=$step, expected=$nFrames) " +
+                        "seg=${predictions.seg.size} (segStep=$segStep, expected=$nSeg)" +
+                        "\ncls prob: mean %.3f min %.3f max %.3f".format(
+                            meanCls,
+                            probabilities.minOrNull() ?: 0f,
+                            probabilities.maxOrNull() ?: 0f,
+                        ) +
+                        "\npredictions CSV: %.1f KiB".format(predictionsFile.length() / 1024.0) +
+                        "\nanalysis total: $wallMs ms" +
+                        "\nlog: $logPath"
+                    val result = VideoResult(
+                        uri,
+                        predictionsFile,
+                        fps,
+                        step,
+                        segStep,
+                        rotation,
+                        playbackDecodeW,
+                        playbackDecodeH,
+                        playbackFrameW,
+                        playbackFrameH,
+                        playbackPadSide,
+                        playbackXOffset,
+                        playbackYOffset,
+                        summary,
+                        thresholdSel,
+                    )
+                    AppLog.log("summary: " + playbackSummary(result, predictions).replace("\n", " | "))
+                    runOnUiThread {
+                        if (!destroyed) {
+                            lastResult = result
+                            startPlayback(result)
+                        }
+                    }
                 } finally {
-                    pending.forEach { it.bgrWork.release() }
-                    segMasks.clear()
-                    predictionWriter.close()
+                    meta.release()
                 }
-
+            } catch (e: VideoError) {
                 if (destroyed) return@Thread
-                if (segCount == 0 || clsCount == 0) {
-                    throw IllegalStateException("no predictions were produced")
-                }
-                val predictions = PredictionCsvReader.read(predictionsFile)
-                require(predictions.seg.size == segCount && predictions.cls.size == clsCount)
-                postAnalysisProgress(100)
-                AppLog.log(
-                    "analysis done: decodedFrames=${decodeResult.decodedFrames} " +
-                        "convertedFrames=${decodeResult.convertedFrames} " +
-                        "decodeMs=${decodeResult.decodeMs} " +
-                        "conversionMs=${decodeResult.conversionMs} " +
-                        "seg=${predictions.seg.size} cls=${predictions.cls.size}"
-                )
-                sums["decode (MediaCodec sequential)"] = decodeResult.decodeMs.toDouble()
-                counts["decode (MediaCodec sequential)"] =
-                    decodeResult.decodedFrames.toInt().coerceAtLeast(1)
-                sums["YUV->RGBA + scale"] = decodeResult.conversionMs.toDouble()
-                counts["YUV->RGBA + scale"] =
-                    decodeResult.convertedFrames.toInt().coerceAtLeast(1)
-
-                val wallMs = (System.nanoTime() - wall0) / 1_000_000
-                val probabilities = predictions.cls.map { it.probability }
-                val meanCls = probabilities.average()
-                val summary = sums.entries.joinToString("\n") { (label, sum) ->
-                    val count = counts[label]!!
-                    "$label:  mean %.2f ms  (n=$count)".format(sum / count)
-                } + "\nfps=$fps decoded=${decodeResult.decodedFrames} " +
-                    "converted=${decodeResult.convertedFrames} " +
-                    "cls=${predictions.cls.size} (step=$step, expected=$nFrames) " +
-                    "seg=${predictions.seg.size} (segStep=$segStep, expected=$nSeg)" +
-                    "\ncls prob: mean %.3f min %.3f max %.3f".format(
-                        meanCls,
-                        probabilities.minOrNull() ?: 0f,
-                        probabilities.maxOrNull() ?: 0f,
-                    ) +
-                    "\npredictions CSV: %.1f KiB".format(predictionsFile.length() / 1024.0) +
-                    "\nanalysis total: $wallMs ms" +
-                    "\nlog: $logPath"
-                val result = VideoResult(
-                    uri,
-                    predictionsFile,
-                    fps,
-                    step,
-                    segStep,
-                    rotation,
-                    playbackDecodeW,
-                    playbackDecodeH,
-                    playbackFrameW,
-                    playbackFrameH,
-                    playbackPadSide,
-                    playbackXOffset,
-                    playbackYOffset,
-                    summary,
-                    thresholdSel,
-                )
-                AppLog.log("summary: " + playbackSummary(result, predictions).replace("\n", " | "))
+                lastResult = null
+                clearAnnotationCache()
+                AppLog.error("processVideo failed after ${elapsedS()}s", e)
                 runOnUiThread {
                     if (!destroyed) {
-                        lastResult = result
-                        startPlayback(result)
+                        stopPlayback()
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                        txtResult.text = e.message ?: "Unknown error"
                     }
                 }
             } catch (e: Throwable) {
@@ -658,7 +751,7 @@ class VideoActivity : AppCompatActivity() {
             try {
                 val predictions = PredictionCsvReader.read(res.predictionsFile)
                 if (predictions.seg.isEmpty() || predictions.cls.isEmpty()) {
-                    throw IllegalStateException("predictions file is empty")
+                    throw VideoError.InvalidPredictionsFile("predictions file is empty")
                 }
                 val clsByIndex = predictions.cls.associateBy { it.frameIndex }
                 runOnUiThread {
@@ -680,7 +773,15 @@ class VideoActivity : AppCompatActivity() {
                     val targetNs = playbackStartNs + idx * periodNs
                     val remainingNs = targetNs - System.nanoTime()
                     if (remainingNs > 0L) {
-                        Thread.sleep(remainingNs / 1_000_000L, (remainingNs % 1_000_000L).toInt())
+                        // Sleep most of the remaining time, then busy-wait the last ~1ms
+                        // for tighter frame pacing than Thread.sleep alone provides.
+                        val sleepMs = (remainingNs / 1_000_000L) - 1L
+                        if (sleepMs > 0L) {
+                            Thread.sleep(sleepMs)
+                        }
+                        while (System.nanoTime() < targetNs) {
+                            Thread.yield()
+                        }
                     }
                     val rotated = orient(raw, res.rotation)
                     try {
@@ -806,9 +907,12 @@ class VideoActivity : AppCompatActivity() {
         stopPlayback()
         setBusy(false)
         txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-        txtResult.text = getString(
-            R.string.playback_error, error.javaClass.simpleName, error.message
-        )
+        val message = if (error is VideoError) {
+            error.message ?: "Unknown playback error"
+        } else {
+            getString(R.string.playback_error, error.javaClass.simpleName, error.message)
+        }
+        txtResult.text = message
     }
 
     private fun setBusy(busy: Boolean) {
@@ -829,5 +933,11 @@ class VideoActivity : AppCompatActivity() {
         const val DEFAULT_SEG_FPS_INDEX = 3
         const val DEFAULT_CLS_FPS_INDEX = 5
         const val DEFAULT_THRESHOLD_INDEX = 9
+
+        /** Maximum video duration in seconds (5 minutes). */
+        const val MAX_DURATION_SEC = 300
+
+        /** Maximum total frames (5 minutes at 30fps = 9000 frames). */
+        const val MAX_FRAMES = 9000
     }
 }

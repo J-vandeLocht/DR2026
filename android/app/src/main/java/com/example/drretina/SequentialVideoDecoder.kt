@@ -2,8 +2,8 @@ package com.example.drretina
 
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.ImageFormat
 import android.media.Image
+import android.media.ImageFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -20,6 +20,9 @@ import org.opencv.imgproc.Imgproc
  * Sequential MediaExtractor + MediaCodec decoder. Filtering happens before YUV conversion,
  * so skipped frames still use the hardware decoder but do not allocate Bitmaps or enter OpenCV.
  * The callback receives a decoder-owned Bitmap that is recycled when the callback returns.
+ *
+ * Fail-fast policy: any unsupported format, layout, or timing anomaly raises a [VideoError]
+ * immediately. No silent fallbacks — a wrong conversion is worse than a loud failure.
  */
 class SequentialVideoDecoder(
     private val context: Context,
@@ -31,6 +34,7 @@ class SequentialVideoDecoder(
         val width: Int,
         val height: Int,
         val durationUs: Long,
+        val frameRate: Float,
     )
 
     data class DecodeResult(
@@ -43,18 +47,52 @@ class SequentialVideoDecoder(
     companion object {
         private const val TIMEOUT_US = 10_000L
 
+        private val SUPPORTED_MIME_PREFIXES = listOf(
+            "video/avc",   // H.264
+            "video/hevc",  // H.265
+            "video/vp8",
+            "video/vp9",
+            "video/av01",
+        )
+
         fun probe(context: Context, uri: Uri): VideoInfo {
             val extractor = MediaExtractor()
             try {
                 extractor.setDataSource(context, uri, null)
                 val track = selectVideoTrack(extractor)
                 val format = extractor.getTrackFormat(track)
+
+                val mime = format.getString(MediaFormat.KEY_MIME)
+                    ?: throw VideoError.UnsupportedMimeType("unknown")
+
+                if (SUPPORTED_MIME_PREFIXES.none { mime.startsWith(it) }) {
+                    throw VideoError.UnsupportedMimeType(mime)
+                }
+
+                val width = format.getInteger(MediaFormat.KEY_WIDTH)
+                val height = format.getInteger(MediaFormat.KEY_HEIGHT)
+                if (width <= 0 || height <= 0 || width % 2 != 0 || height % 2 != 0) {
+                    throw VideoError.InvalidFrameDimensions(width, height)
+                }
+
+                val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
+                    format.getLong(MediaFormat.KEY_DURATION) else -1L
+
+                val frameRate = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
+                    format.getFloat(MediaFormat.KEY_FRAME_RATE)
+                } else {
+                    throw VideoError.FpsUnavailable()
+                }
+                if (!frameRate.isFinite() || frameRate <= 0f) {
+                    throw VideoError.FpsUnavailable()
+                }
+
                 return VideoInfo(
-                    mime = format.getString(MediaFormat.KEY_MIME) ?: "",
-                    width = format.getInteger(MediaFormat.KEY_WIDTH),
-                    height = format.getInteger(MediaFormat.KEY_HEIGHT),
-                    durationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
-                        format.getLong(MediaFormat.KEY_DURATION) else -1L,
+                    mime = mime,
+                    width = width,
+                    height = height,
+                    durationUs = durationUs,
+                    frameRate = frameRate,
                 )
             } finally {
                 extractor.release()
@@ -66,7 +104,7 @@ class SequentialVideoDecoder(
                 val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME)
                 if (mime != null && mime.startsWith("video/")) return i
             }
-            throw IllegalStateException("no video track found")
+            throw VideoError.NoVideoTrack()
         }
     }
 
@@ -84,13 +122,17 @@ class SequentialVideoDecoder(
         var convertedFrames = 0L
         var decodeNs = 0L
         var conversionNs = 0L
+        var lastPtsUs = -1L
+        var ptsDeltaUs = -1L
+        var vfrDetected = false
+
         try {
             extractor.setDataSource(context, uri, null)
             val track = selectVideoTrack(extractor)
             extractor.selectTrack(track)
             val format = extractor.getTrackFormat(track)
             val mime = format.getString(MediaFormat.KEY_MIME)
-                ?: throw IllegalStateException("video track has no MIME type")
+                ?: throw VideoError.UnsupportedMimeType("unknown")
 
             val dec = MediaCodec.createDecoderByType(mime)
             decoder = dec
@@ -105,7 +147,7 @@ class SequentialVideoDecoder(
             var inputDone = false
             var outputDone = false
             while (!outputDone) {
-                if (shouldCancel()) throw InterruptedException("video decoding cancelled")
+                if (shouldCancel()) throw VideoError.ActivityDestroyed()
                 val iterationStart = System.nanoTime()
                 var frameConversionNs = 0L
                 var pendingBitmap: Bitmap? = null
@@ -116,7 +158,9 @@ class SequentialVideoDecoder(
                     val inIdx = dec.dequeueInputBuffer(TIMEOUT_US)
                     if (inIdx >= 0) {
                         val buf = dec.getInputBuffer(inIdx)
-                            ?: throw IllegalStateException("decoder returned a null input buffer")
+                            ?: throw VideoError.AnalysisFailed(
+                                IllegalStateException("decoder returned a null input buffer")
+                            )
                         val size = extractor.readSampleData(buf, 0)
                         if (size < 0) {
                             dec.queueInputBuffer(
@@ -140,6 +184,22 @@ class SequentialVideoDecoder(
                         decodedFrames++
                         pendingPtsUs = info.presentationTimeUs
                         pendingIndex = index
+
+                        // VFR detection: track PTS deltas across decoded frames.
+                        // After the first delta is established, any significant deviation
+                        // indicates variable frame rate, which we refuse to process.
+                        if (lastPtsUs >= 0) {
+                            val delta = pendingPtsUs - lastPtsUs
+                            if (ptsDeltaUs < 0) {
+                                ptsDeltaUs = delta
+                            } else if (delta > 0 &&
+                                (delta < ptsDeltaUs * 0.5 || delta > ptsDeltaUs * 1.5)
+                            ) {
+                                vfrDetected = true
+                            }
+                        }
+                        lastPtsUs = pendingPtsUs
+
                         if (frameFilter(pendingPtsUs, index)) {
                             val conversionStart = System.nanoTime()
                             val image = dec.getOutputImage(outIdx)
@@ -149,8 +209,10 @@ class SequentialVideoDecoder(
                                         image, outWidth, outHeight, squarePadding
                                     )
                                 } else {
-                                    throw IllegalStateException(
-                                        "decoder returned a null image at outIdx=$outIdx pts=$pendingPtsUs"
+                                    throw VideoError.AnalysisFailed(
+                                        IllegalStateException(
+                                            "decoder returned a null image at outIdx=$outIdx pts=$pendingPtsUs"
+                                        )
                                     )
                                 }
                             } finally {
@@ -175,6 +237,11 @@ class SequentialVideoDecoder(
                     }
                 }
             }
+
+            if (vfrDetected) {
+                throw VideoError.VariableFrameRate()
+            }
+
             return DecodeResult(
                 decodedFrames = decodedFrames,
                 convertedFrames = convertedFrames,
@@ -195,63 +262,57 @@ class SequentialVideoDecoder(
         squarePadding: Boolean,
     ): Bitmap {
         if (image.format != ImageFormat.YUV_420_888) {
-            throw IllegalStateException("unsupported decoder image format: ${image.format}")
+            throw VideoError.UnsupportedYuvFormat(image.format)
         }
         val w = image.width
         val h = image.height
         if (w <= 0 || h <= 0 || w % 2 != 0 || h % 2 != 0) {
-            throw IllegalStateException("unsupported YUV420 frame size: ${w}x$h")
+            throw VideoError.InvalidFrameDimensions(w, h)
         }
         val crop = image.cropRect
         if (crop.left < 0 || crop.top < 0 || crop.right > w || crop.bottom > h ||
             crop.width() <= 0 || crop.height() <= 0
         ) {
-            throw IllegalStateException("invalid decoder crop $crop for ${w}x$h")
+            throw VideoError.InvalidCropRect(crop.toString(), w, h)
         }
 
         val yP = image.planes[0]
         val uP = image.planes[1]
         val vP = image.planes[2]
+
+        // Fail fast: Y plane must be byte-packed (pixelStride == 1).
+        if (yP.pixelStride != 1) {
+            throw VideoError.UnsupportedYuvLayout(
+                "Y plane pixelStride=${yP.pixelStride}, expected 1"
+            )
+        }
+
         val yMat = Mat(h, w, CvType.CV_8UC1, yP.buffer, yP.rowStride.toLong())
         val rgba = Mat()
         try {
-            var converted = false
-            if (uP.pixelStride == 2 && vP.pixelStride == 2) {
-                val uMat = Mat(h / 2, w / 2, CvType.CV_8UC2, uP.buffer, uP.rowStride.toLong())
-                val vMat = Mat(h / 2, w / 2, CvType.CV_8UC2, vP.buffer, vP.rowStride.toLong())
-                try {
-                    when (vMat.dataAddr() - uMat.dataAddr()) {
-                        1L -> {
-                            Imgproc.cvtColorTwoPlane(
-                                yMat, uMat, rgba, Imgproc.COLOR_YUV2RGBA_NV12
-                            )
-                            converted = true
-                        }
-                        -1L -> {
-                            Imgproc.cvtColorTwoPlane(
-                                yMat, vMat, rgba, Imgproc.COLOR_YUV2RGBA_NV21
-                            )
-                            converted = true
-                        }
-                    }
-                } finally {
-                    uMat.release()
-                    vMat.release()
-                }
+            // Only semi-planar NV12/NV21 is supported. No planar I420 fallback —
+            // silently guessing the layout produces color-corrupted input.
+            if (uP.pixelStride != 2 || vP.pixelStride != 2) {
+                throw VideoError.UnsupportedYuvLayout(
+                    "U pixelStride=${uP.pixelStride}, V pixelStride=${vP.pixelStride}, " +
+                        "expected both=2 (semi-planar NV12/NV21)"
+                )
             }
 
-            if (!converted) {
-                val packed = ByteArray(w * h * 3 / 2)
-                var offset = copyPlane(yP, w, h, packed, 0)
-                offset = copyPlane(uP, w / 2, h / 2, packed, offset)
-                copyPlane(vP, w / 2, h / 2, packed, offset)
-                val yuv = Mat(h * 3 / 2, w, CvType.CV_8UC1)
-                try {
-                    yuv.put(0, 0, packed)
-                    Imgproc.cvtColor(yuv, rgba, Imgproc.COLOR_YUV2RGBA_I420)
-                } finally {
-                    yuv.release()
+            val uMat = Mat(h / 2, w / 2, CvType.CV_8UC2, uP.buffer, uP.rowStride.toLong())
+            val vMat = Mat(h / 2, w / 2, CvType.CV_8UC2, vP.buffer, vP.rowStride.toLong())
+            try {
+                when (vMat.dataAddr() - uMat.dataAddr()) {
+                    1L -> Imgproc.cvtColorTwoPlane(yMat, uMat, rgba, Imgproc.COLOR_YUV2RGBA_NV12)
+                    -1L -> Imgproc.cvtColorTwoPlane(yMat, vMat, rgba, Imgproc.COLOR_YUV2RGBA_NV21)
+                    else -> throw VideoError.UnsupportedYuvLayout(
+                        "U/V plane address delta=${vMat.dataAddr() - uMat.dataAddr()}, " +
+                            "expected +1 (NV12) or -1 (NV21). Planes are not adjacent."
+                    )
                 }
+            } finally {
+                uMat.release()
+                vMat.release()
             }
 
             val cropped = rgba.submat(Rect(crop.left, crop.top, crop.width(), crop.height()))
@@ -300,29 +361,5 @@ class SequentialVideoDecoder(
             rgba.release()
             yMat.release()
         }
-    }
-
-    private fun copyPlane(
-        plane: Image.Plane,
-        width: Int,
-        height: Int,
-        destination: ByteArray,
-        initialOffset: Int,
-    ): Int {
-        val buffer = plane.buffer.duplicate()
-        var offset = initialOffset
-        for (row in 0 until height) {
-            val rowStart = row * plane.rowStride
-            if (plane.pixelStride == 1) {
-                buffer.position(rowStart)
-                buffer.get(destination, offset, width)
-            } else {
-                for (col in 0 until width) {
-                    destination[offset + col] = buffer.get(rowStart + col * plane.pixelStride)
-                }
-            }
-            offset += width
-        }
-        return offset
     }
 }

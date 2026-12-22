@@ -7,22 +7,36 @@ internal class SegMaskWindow {
         private set
 
     fun put(index: Int, mask: FloatArray) {
-        require(index == latestIndex + 1) {
-            "expected seg index ${latestIndex + 1}, got $index"
+        if (index != latestIndex + 1) {
+            throw VideoError.SegMaskSequenceBroken(latestIndex + 1, index)
         }
         masks[index % 2] = mask
         latestIndex = index
     }
 
     fun get(index: Int): FloatArray {
-        require(latestIndex >= 0) { "no seg mask is available" }
-        require(index >= latestIndex - 1) {
-            "seg mask $index is no longer retained at index $latestIndex"
+        if (latestIndex < 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("no seg mask is available (latestIndex=-1)")
+            )
+        }
+        if (index < latestIndex - 1) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException(
+                    "seg mask $index is no longer retained at index $latestIndex"
+                )
+            )
         }
         val retainedIndex = index.coerceAtMost(latestIndex)
-        require(retainedIndex >= 0) { "invalid seg mask index $index" }
+        if (retainedIndex < 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("invalid seg mask index $retainedIndex")
+            )
+        }
         return masks[retainedIndex % 2]
-            ?: throw IllegalStateException("seg mask $retainedIndex is unavailable")
+            ?: throw VideoError.AnalysisFailed(
+                IllegalStateException("seg mask $retainedIndex is unavailable")
+            )
     }
 
     fun clear() {

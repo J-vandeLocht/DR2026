@@ -47,9 +47,27 @@ internal class PlaybackFrameRenderer(
     private var originalOutput: Bitmap? = null
 
     init {
-        require(frameWidth > 0 && frameHeight > 0 && padSide > 0 && size > 0)
-        require(contentX >= 0 && contentY >= 0)
-        require(contentX + contentWidth <= size && contentY + contentHeight <= size)
+        if (frameWidth <= 0 || frameHeight <= 0 || padSide <= 0 || size <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException(
+                    "Invalid renderer geometry: frame=${frameWidth}x$frameHeight " +
+                        "padSide=$padSide size=$size"
+                )
+            )
+        }
+        if (contentX < 0 || contentY < 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("Negative content offset: ($contentX, $contentY)")
+            )
+        }
+        if (contentX + contentWidth > size || contentY + contentHeight > size) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException(
+                    "Content rect (${contentX},${contentY},${contentX + contentWidth},${contentY + contentHeight}) " +
+                        "exceeds output size $size"
+                )
+            )
+        }
         val output = Bitmap.createBitmap(size, size, Bitmap.Config.ARGB_8888)
         originalOutput = output
         originalCanvas.setBitmap(output)
@@ -62,7 +80,14 @@ internal class PlaybackFrameRenderer(
         fraction: Float,
         cls: ClsPrediction?,
     ): PlaybackFrame {
-        require(original.width == frameWidth && original.height == frameHeight)
+        if (original.width != frameWidth || original.height != frameHeight) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException(
+                    "Render input ${original.width}x${original.height} != " +
+                        "expected ${frameWidth}x$frameHeight"
+                )
+            )
+        }
         val output = originalOutput!!
         originalCanvas.drawColor(Color.BLACK)
         originalCanvas.drawBitmap(original, null, contentRect, bitmapPaint)

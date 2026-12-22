@@ -16,7 +16,11 @@ data class NormalizedCrop(
     val size: Double,
 ) {
     fun toNative(padSide: Int, xOffset: Int, yOffset: Int): PixelCrop {
-        require(padSide > 0)
+        if (padSide <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("padSide=$padSide must be > 0")
+            )
+        }
         return PixelCrop(
             centerX * padSide - xOffset,
             centerY * padSide - yOffset,
@@ -75,6 +79,9 @@ internal class PredictionCsvWriter(file: File) : Closeable {
         crop: NormalizedCrop?,
         probability: Float?,
     ) {
+        // Keep exact same format as before — Double.toString() and Float.toString()
+        // are locale-independent in Kotlin/JVM (always use '.' as decimal separator).
+        // Changing the format would alter CSV bytes even if parsed values are equal.
         val fields = mutableListOf(type, frameIndex.toString(), ptsUs.toString())
         if (ellipse == null) {
             repeat(5) { fields.add("") }
@@ -112,15 +119,26 @@ internal object PredictionCsvReader {
         val seg = mutableListOf<SegPrediction>()
         val cls = mutableListOf<ClsPrediction>()
         file.bufferedReader().use { reader ->
-            val header = reader.readLine() ?: throw IllegalStateException("empty predictions file")
-            require(header == PredictionCsvWriter.HEADER) { "unexpected predictions header" }
+            val header = reader.readLine()
+                ?: throw VideoError.InvalidPredictionsFile("empty file")
+            if (header != PredictionCsvWriter.HEADER) {
+                throw VideoError.InvalidPredictionsFile(
+                    "unexpected header: '$header', expected '${PredictionCsvWriter.HEADER}'"
+                )
+            }
+            var lineNum = 1
             reader.forEachLine { line ->
+                lineNum++
                 if (line.isNotBlank()) {
                     val columns = line.split(',')
-                    require(columns.size == 12) { "invalid predictions row" }
-                    val frameIndex = columns[1].toLong()
-                    val ptsUs = columns[2].toLong()
-                    val ellipse = readEllipse(columns)
+                    if (columns.size != 12) {
+                        throw VideoError.InvalidPredictionsFile(
+                            "line $lineNum: expected 12 columns, got ${columns.size}: '$line'"
+                        )
+                    }
+                    val frameIndex = parseLong(columns[1], lineNum, "frame_index")
+                    val ptsUs = parseLong(columns[2], lineNum, "pts_us")
+                    val ellipse = readEllipse(columns, lineNum)
                     when (columns[0]) {
                         "seg" -> seg.add(SegPrediction(frameIndex, ptsUs, ellipse))
                         "cls" -> cls.add(
@@ -128,11 +146,13 @@ internal object PredictionCsvReader {
                                 frameIndex,
                                 ptsUs,
                                 ellipse,
-                                readCrop(columns),
-                                columns[11].toFloat(),
+                                readCrop(columns, lineNum),
+                                parseFloat(columns[11], lineNum, "probability"),
                             )
                         )
-                        else -> throw IllegalStateException("unknown prediction type ${columns[0]}")
+                        else -> throw VideoError.InvalidPredictionsFile(
+                            "line $lineNum: unknown type '${columns[0]}'"
+                        )
                     }
                 }
             }
@@ -140,25 +160,69 @@ internal object PredictionCsvReader {
         return PredictionSet(seg.sortedBy { it.frameIndex }, cls.sortedBy { it.frameIndex })
     }
 
-    private fun readEllipse(columns: List<String>): EllipseParams? {
-        if (columns[3].isEmpty()) return null
-        require((3..7).all { columns[it].isNotEmpty() }) { "incomplete ellipse" }
+    private fun parseLong(value: String, lineNum: Int, field: String): Long {
+        return value.toLongOrNull()
+            ?: throw VideoError.InvalidPredictionsFile(
+                "line $lineNum: invalid $field '$value'"
+            )
+    }
+
+    private fun parseFloat(value: String, lineNum: Int, field: String): Float {
+        return value.toFloatOrNull()
+            ?: throw VideoError.InvalidPredictionsFile(
+                "line $lineNum: invalid $field '$value'"
+            )
+    }
+
+    private fun parseDouble(value: String, lineNum: Int, field: String): Double {
+        return value.toDoubleOrNull()
+            ?: throw VideoError.InvalidPredictionsFile(
+                "line $lineNum: invalid $field '$value'"
+            )
+    }
+
+    private fun readEllipse(columns: List<String>, lineNum: Int): EllipseParams? {
+        if (columns[3].isEmpty()) {
+            // All 5 ellipse fields must be empty together.
+            if ((3..7).any { columns[it].isNotEmpty() }) {
+                throw VideoError.InvalidPredictionsFile(
+                    "line $lineNum: partial ellipse data (some fields empty, others not)"
+                )
+            }
+            return null
+        }
+        if ((3..7).any { columns[it].isEmpty() }) {
+            throw VideoError.InvalidPredictionsFile(
+                "line $lineNum: incomplete ellipse (some fields empty, others not)"
+            )
+        }
         return EllipseParams(
-            columns[3].toDouble(),
-            columns[4].toDouble(),
-            columns[5].toDouble(),
-            columns[6].toDouble(),
-            columns[7].toDouble(),
+            parseDouble(columns[3], lineNum, "cx"),
+            parseDouble(columns[4], lineNum, "cy"),
+            parseDouble(columns[5], lineNum, "width"),
+            parseDouble(columns[6], lineNum, "height"),
+            parseDouble(columns[7], lineNum, "angle"),
         )
     }
 
-    private fun readCrop(columns: List<String>): NormalizedCrop? {
-        if (columns[8].isEmpty()) return null
-        require((8..10).all { columns[it].isNotEmpty() }) { "incomplete crop" }
+    private fun readCrop(columns: List<String>, lineNum: Int): NormalizedCrop? {
+        if (columns[8].isEmpty()) {
+            if ((8..10).any { columns[it].isNotEmpty() }) {
+                throw VideoError.InvalidPredictionsFile(
+                    "line $lineNum: partial crop data (some fields empty, others not)"
+                )
+            }
+            return null
+        }
+        if ((8..10).any { columns[it].isEmpty() }) {
+            throw VideoError.InvalidPredictionsFile(
+                "line $lineNum: incomplete crop (some fields empty, others not)"
+            )
+        }
         return NormalizedCrop(
-            columns[8].toDouble(),
-            columns[9].toDouble(),
-            columns[10].toDouble(),
+            parseDouble(columns[8], lineNum, "crop_cx"),
+            parseDouble(columns[9], lineNum, "crop_cy"),
+            parseDouble(columns[10], lineNum, "crop_size"),
         )
     }
 }

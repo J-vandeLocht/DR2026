@@ -176,7 +176,9 @@ the previous V-before-U/NV12 and BGR/RGB mismatch, so updated predictions can di
 color-distorted phone input and should be checked against the server pipeline.
 
 For an S23 before/after comparison, use the same video, model assets, and fps settings. Do one
-warm-up run, then run at least three times and keep the logs from `Download/DRRetina/`. The summary
+warm-up run, then run at least three times and keep the logs from
+`Android/data/com.example.drretina/files/logs/` (retrieve via `adb pull` or Device File Explorer).
+The summary
 reports total wall time and mean milliseconds per invocation for:
 
 - `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
@@ -232,3 +234,50 @@ These optimizations introduce no quantization, model replacement, or input-resol
   deliberately left out of this minimal version.
 - The DR grading itself (DINOv3 + transformer) stays server-side; this app only does the
   pre-processing stage (crop + frame selection).
+
+## Robustness & fail-fast policy (v2)
+
+This version introduces a **fail-fast, no-silent-fallback** policy. When something goes wrong,
+the app stops and shows a clear error instead of producing potentially incorrect results.
+
+### What changed
+
+| Area | Before | After |
+|---|---|---|
+| **FPS detection** | Fell back to 30fps if metadata unavailable | Fails with `FpsUnavailable` — no guessing |
+| **FPS cross-check** | None | Metadata FPS and track FPS must agree within 0.5 |
+| **YUV conversion** | NV12/NV21 detection + I420 planar fallback | Only NV12/NV21 semi-planar supported; fails on anything else |
+| **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
+| **Video length** | Unlimited | Max 300s / 9000 frames — fails with `VideoTooLong` |
+| **VFR videos** | Not detected | Detected via PTS delta analysis; fails with `VariableFrameRate` |
+| **Error handling** | `require()` / `IllegalStateException` crashes | Typed `VideoError` sealed class with user-friendly messages |
+| **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
+| **Log storage** | Public `Download/DRRetina/` (world-readable) | App-private `Android/data/.../files/logs/` |
+| **Config changes** | Activity destroyed on rotation, state lost | `configChanges` in manifest preserves state |
+| **Playback timing** | `Thread.sleep()` only | Sleep + busy-wait last ~1ms for tighter pacing |
+| **Release build** | `isMinifyEnabled = false` | ProGuard/R8 enabled with keep rules for ONNX/OpenCV |
+| **Dimensions** | Validated during decode | Validated upfront in `probe()` — fails earlier |
+
+### Error types
+
+All failures are reported as `VideoError` subtypes with user-facing messages:
+
+- `ModelMissing` / `ModelInputMismatch` — model files absent or wrong input size
+- `OpenCVInitFailed` — native libraries won't load on this device
+- `NoVideoTrack` / `UnsupportedMimeType` — not a valid/supported video
+- `UnsupportedYuvFormat` / `UnsupportedYuvLayout` — decoder output format not supported
+- `InvalidFrameDimensions` / `InvalidCropRect` — malformed video geometry
+- `FpsUnavailable` — frame rate cannot be determined reliably
+- `VariableFrameRate` — VFR detected, re-encode to CFR
+- `UnsupportedRotation` — rotation not a multiple of 90°
+- `VideoTooLong` — exceeds 300s / 9000 frames
+- `NoPredictionsProduced` — no seg/cls results (empty/corrupted video)
+- `SegMaskSequenceBroken` — frames dropped or out of order
+
+### Result compatibility
+
+For videos that processed successfully with the previous version, the analysis results
+(predictions.csv values) are **identical**. The computation path — frame sampling, model
+inference, post-processing, normalization — is unchanged. Differences only appear when the
+old code would have silently produced wrong results (e.g., wrong FPS fallback, I420 color
+corruption); those cases now fail loudly instead.
