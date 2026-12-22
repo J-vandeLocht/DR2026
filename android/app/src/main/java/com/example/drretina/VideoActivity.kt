@@ -307,14 +307,16 @@ class VideoActivity : AppCompatActivity() {
                         AppLog.fallback("duration metadata unavailable from MediaMetadataRetriever")
                     }
 
-                    // FPS must be reliably known. No fallback to a guessed value —
-                    // a wrong FPS silently produces incorrectly sampled frames.
+                    // FPS detection — matches server convention
+                    // (informative_frames/extract_inf_frames.py:208-211):
+                    //   1. Try metadata FPS
+                    //   2. Try track FPS (MediaExtractor)
+                    //   3. Fall back to 30.0 with a logged warning
+                    // All fallbacks are logged — never silent.
                     val fpsStr = meta.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
                     )
-                    val fps = fpsStr?.toFloatOrNull()?.takeIf { it > 0f && it.isFinite() }
-                        ?: throw VideoError.FpsUnavailable()
-                    AppLog.log("fps source: MediaMetadataRetriever METADATA_KEY_CAPTURE_FRAMERATE=$fps")
+                    val metadataFps = fpsStr?.toFloatOrNull()?.takeIf { it > 0f && it.isFinite() }
 
                     val rotationStr = meta.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
@@ -324,29 +326,53 @@ class VideoActivity : AppCompatActivity() {
                         AppLog.fallback("rotation metadata unavailable, assuming 0 degrees")
                     }
 
-                    AppLog.log(
-                        "metadata: durationMs=$durMs fps=$fps rotation=$rotation " +
-                            "segFps=$segFpsSel clsFps=$clsFpsSel threshold=$thresholdSel"
-                    )
-
-                    // ---- Probe the video track — validates mime, dimensions, fps ----
+                    // ---- Probe the video track — validates mime, dimensions ----
                     val vinfo = SequentialVideoDecoder.probe(this, uri)
                     AppLog.log(
                         "track: mime=${vinfo.mime} ${vinfo.width}x${vinfo.height} " +
                             "durationUs=${vinfo.durationUs} frameRate=${vinfo.frameRate}"
                     )
 
-                    // Cross-check: metadata FPS and track FPS must agree within tolerance.
-                    // A mismatch indicates unreliable metadata — fail rather than guess.
-                    if (kotlin.math.abs(fps - vinfo.frameRate) > FPS_CROSSCHECK_TOLERANCE) {
-                        throw VideoError.AnalysisFailed(
-                            IllegalStateException(
-                                "FPS mismatch: metadata=$fps, track=${vinfo.frameRate}. " +
-                                    "Cannot determine correct frame rate."
+                    // Resolve FPS: metadata → track → 30.0 fallback (server convention).
+                    val fps: Float
+                    when {
+                        metadataFps != null && vinfo.frameRate > 0f -> {
+                            if (kotlin.math.abs(metadataFps - vinfo.frameRate) > FPS_CROSSCHECK_TOLERANCE) {
+                                AppLog.fallback(
+                                    "fps mismatch: metadata=$metadataFps track=${vinfo.frameRate}, " +
+                                        "using metadata (server convention: trust primary source)"
+                                )
+                            } else {
+                                AppLog.optimization("fps cross-check passed: metadata=$metadataFps track=${vinfo.frameRate}")
+                            }
+                            fps = metadataFps
+                            AppLog.log("fps source: MediaMetadataRetriever=$fps")
+                        }
+                        metadataFps != null -> {
+                            fps = metadataFps
+                            AppLog.log("fps source: MediaMetadataRetriever=$fps (track FPS unavailable)")
+                        }
+                        vinfo.frameRate > 0f -> {
+                            fps = vinfo.frameRate
+                            AppLog.fallback(
+                                "fps metadata unavailable, using track FPS=$fps " +
+                                    "(server convention: extract_inf_frames.py falls back similarly)"
                             )
-                        )
+                        }
+                        else -> {
+                            fps = DEFAULT_FPS
+                            AppLog.fallback(
+                                "fps unavailable from both metadata and track, " +
+                                    "falling back to $DEFAULT_FPS fps " +
+                                    "(matches server: extract_inf_frames.py:210 'falling back to 30.0')"
+                            )
+                        }
                     }
-                    AppLog.optimization("fps cross-check passed: metadata=$fps track=${vinfo.frameRate}")
+
+                    AppLog.log(
+                        "metadata: durationMs=$durMs fps=$fps rotation=$rotation " +
+                            "segFps=$segFpsSel clsFps=$clsFpsSel threshold=$thresholdSel"
+                    )
 
                     val analysis = VideoGeometry.analysis(
                         vinfo.width, vinfo.height, rotation, MODEL_INPUT
@@ -1146,9 +1172,16 @@ class VideoActivity : AppCompatActivity() {
          * Maximum allowed difference between MediaMetadataRetriever FPS and
          * MediaExtractor track FPS. Accounts for rounding differences in how
          * the two APIs report fractional frame rates (e.g., 29.97 vs 30.0).
-         * A larger mismatch indicates unreliable metadata.
+         * A larger mismatch is logged as a fallback warning but does not fail.
          */
         const val FPS_CROSSCHECK_TOLERANCE = 0.5f
+
+        /**
+         * Default frame rate when neither metadata nor track FPS is available.
+         * Matches the server convention in informative_frames/extract_inf_frames.py:210
+         * which falls back to 30.0 with a warning when OpenCV reports invalid FPS.
+         */
+        const val DEFAULT_FPS = 30f
 
         /**
          * Hard limit on pending cls frames waiting for a seg mask.

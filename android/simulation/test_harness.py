@@ -323,12 +323,11 @@ class EllipseParams:
 # ============================================================================
 
 def checkFPSCrossCheck(metadataFps: float, trackFps: float) -> None:
-    """Mirror of FPS cross-check in VideoActivity.processVideo"""
+    """Mirror of FPS cross-check in VideoActivity.processVideo.
+    Now advisory only — logs a warning on mismatch but does not fail.
+    Matches server convention: trust primary source, warn on discrepancy."""
     if abs(metadataFps - trackFps) > 0.5:
-        raise AnalysisFailed(
-            f"FPS mismatch: metadata={metadataFps}, track={trackFps}. "
-            f"Cannot determine correct frame rate."
-        )
+        pass  # Log warning in real code; advisory only, does not block.
 
 # ============================================================================
 # Test runner
@@ -1010,21 +1009,38 @@ def _():
 def _():
     checkFPSCrossCheck(29.97, 30.0)
 
-@test("Mismatched FPS (30.0 vs 60.0) -> AnalysisFailed")
+@test("Mismatched FPS (30.0 vs 60.0) -> logged warning, uses metadata (server convention)")
 def _():
-    assertRaises(AnalysisFailed, checkFPSCrossCheck, 30.0, 60.0)
+    # Server convention: trust primary source, log mismatch, don't fail.
+    # The cross-check is now advisory, not blocking.
+    checkFPSCrossCheck(30.0, 60.0)  # no exception — just logs
 
-@test("Mismatched FPS (24.0 vs 30.0) -> AnalysisFailed")
+@test("Mismatched FPS (24.0 vs 30.0) -> logged warning, uses metadata")
 def _():
-    assertRaises(AnalysisFailed, checkFPSCrossCheck, 24.0, 30.0)
+    checkFPSCrossCheck(24.0, 30.0)  # no exception — just logs
 
 @test("Edge: exactly 0.5 difference -> OK")
 def _():
     checkFPSCrossCheck(30.0, 30.5)
 
-@test("Edge: 0.51 difference -> AnalysisFailed")
+@test("Edge: 0.51 difference -> logged warning, still proceeds")
 def _():
-    assertRaises(AnalysisFailed, checkFPSCrossCheck, 30.0, 30.51)
+    checkFPSCrossCheck(30.0, 30.51)  # no exception — just logs
+
+@test("FPS fallback chain: metadata unavailable, track available -> use track")
+def _():
+    # Server convention: try metadata, try track, fall back to 30.
+    metadataFps = None
+    trackFps = 24.0
+    fps = metadataFps if metadataFps is not None else (trackFps if trackFps > 0 else 30.0)
+    assertEqual(fps, 24.0)
+
+@test("FPS fallback chain: both unavailable -> fall back to 30.0")
+def _():
+    metadataFps = None
+    trackFps = 0.0
+    fps = metadataFps if metadataFps is not None else (trackFps if trackFps > 0 else 30.0)
+    assertEqual(fps, 30.0)
 
 # ============================================================================
 # TESTS: Frame sampling simulation — full pipeline dry-run

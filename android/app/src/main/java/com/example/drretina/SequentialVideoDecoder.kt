@@ -97,13 +97,13 @@ class SequentialVideoDecoder(
                 val durationUs = if (format.containsKey(MediaFormat.KEY_DURATION))
                     format.getLong(MediaFormat.KEY_DURATION) else -1L
 
+                // Frame rate is returned as 0f when unavailable — the caller
+                // decides the fallback strategy (matching server convention:
+                // try metadata, try track, fall back to 30fps with a warning).
                 val frameRate = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    format.getFloat(MediaFormat.KEY_FRAME_RATE)
+                    format.getFloat(MediaFormat.KEY_FRAME_RATE).takeIf { it.isFinite() && it > 0f } ?: 0f
                 } else {
-                    throw VideoError.FpsUnavailable()
-                }
-                if (!frameRate.isFinite() || frameRate <= 0f) {
-                    throw VideoError.FpsUnavailable()
+                    0f
                 }
 
                 return VideoInfo(
