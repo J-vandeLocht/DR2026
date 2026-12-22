@@ -57,22 +57,46 @@ class Pipeline(private val context: Context) {
         private set
     private val clahe by lazy { Imgproc.createCLAHE(2.0, Size(8.0, 8.0)) }
 
-    fun loadModels() {
-        if (!OpenCVLoader.initDebug()) throw RuntimeException("OpenCV native init failed (initDebug=false)")
+    fun loadModels(expectedInputSize: Int) {
+        if (!OpenCVLoader.initDebug()) throw VideoError.OpenCVInitFailed()
+        AppLog.optimization("OpenCV native libraries loaded successfully")
         ortEnv = OrtEnvironment.getEnvironment()
-        // ORT 1.20 has no OrtSession(env, path, options) constructor -- use env.createSession
+
         val segAsset = modelAsset("seg_fold_0.onnx")
         val clsAsset = modelAsset("cls_fold_0.onnx")
+
+        // Verify assets exist before attempting to load — fail with a clear message.
+        val assetList = context.assets.list("")?.toList() ?: emptyList()
+        if (segAsset !in assetList) throw VideoError.ModelMissing(segAsset)
+        if (clsAsset !in assetList) throw VideoError.ModelMissing(clsAsset)
+
+        // Log which model variants are being used (int8 quantized vs fp32).
+        if (segAsset.contains("_int8")) {
+            AppLog.optimization("seg model: using int8 quantized variant ($segAsset)")
+        } else {
+            AppLog.log("seg model: using fp32 variant ($segAsset) — no int8 variant found")
+        }
+        if (clsAsset.contains("_int8")) {
+            AppLog.optimization("cls model: using int8 quantized variant ($clsAsset)")
+        } else {
+            AppLog.log("cls model: using fp32 variant ($clsAsset) — no int8 variant found")
+        }
+
         segSession = ortEnv.createSession(assetFilePath(segAsset), OrtSession.SessionOptions())
         clsSession = ortEnv.createSession(assetFilePath(clsAsset), OrtSession.SessionOptions())
+
         segSize = inputSizeOf(segSession)
         clsSize = inputSizeOf(clsSession)
-    }
 
-    /** Force both model input sizes (the exported models are size-agnostic). */
-    fun forceInputSize(size: Int) {
-        segSize = size
-        clsSize = size
+        // Fail fast if model input size doesn't match what the app expects.
+        // No silent override — a wrong input size produces garbage results.
+        if (segSize != expectedInputSize) {
+            throw VideoError.ModelInputMismatch("seg_fold_0.onnx", segSize, expectedInputSize)
+        }
+        if (clsSize != expectedInputSize) {
+            throw VideoError.ModelInputMismatch("cls_fold_0.onnx", clsSize, expectedInputSize)
+        }
+        AppLog.log("models loaded: seg=${segSize}px cls=${clsSize}px (expected ${expectedInputSize}px)")
     }
 
     fun loadedModelNames(): String =
@@ -84,10 +108,18 @@ class Pipeline(private val context: Context) {
         try { if (::ortEnv.isInitialized) ortEnv.close() } catch (_: Exception) {}
     }
 
-    /** "x.onnx" -> "x_int8.onnx" if that quantized variant exists in assets, else "x.onnx". */
+    /**
+     * "x.onnx" -> "x_int8.onnx" if that quantized variant exists in assets, else "x.onnx".
+     * Throws [VideoError.ModelMissing] if neither variant exists.
+     */
     fun modelAsset(base: String): String {
         val q = base.replace(".onnx", "_int8.onnx")
-        return if (context.assets.list("")?.contains(q) == true) q else base
+        val assetList = context.assets.list("")?.toList() ?: emptyList()
+        return when {
+            q in assetList -> q
+            base in assetList -> base
+            else -> throw VideoError.ModelMissing(base)
+        }
     }
 
     fun assetFilePath(name: String): String {
@@ -99,8 +131,21 @@ class Pipeline(private val context: Context) {
 
     /** Input spatial size S of the [1,3,S,S] ONNX input named "input". */
     private fun inputSizeOf(session: OrtSession): Int {
-        val info = session.inputInfo["input"]!!.info
-        val shape = (info as ai.onnxruntime.TensorInfo).shape
+        val inputInfo = session.inputInfo["input"]
+            ?: throw VideoError.AnalysisFailed(
+                IllegalStateException("ONNX model has no input named 'input'. Available: ${session.inputInfo.keys}")
+            )
+        val shape = (inputInfo.info as ai.onnxruntime.TensorInfo).shape
+        if (shape.size != 4) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("Expected 4D input shape [1,3,H,W], got ${shape.toList()}")
+            )
+        }
+        if (shape[2] != shape[3]) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("Expected square input [1,3,S,S], got ${shape.toList()}")
+            )
+        }
         return shape[2].toInt()
     }
 
@@ -139,8 +184,12 @@ class Pipeline(private val context: Context) {
     }
 
     fun segProbModelInput(bgr: Mat): Mat {
-        require(bgr.rows() == segSize && bgr.cols() == segSize) {
-            "seg input must be ${segSize}x${segSize}, got ${bgr.cols()}x${bgr.rows()}"
+        if (bgr.rows() != segSize || bgr.cols() != segSize) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException(
+                    "seg input must be ${segSize}x${segSize}, got ${bgr.cols()}x${bgr.rows()}"
+                )
+            )
         }
         return segProbSquare(bgr)
     }
@@ -286,9 +335,13 @@ class Pipeline(private val context: Context) {
             val results = session.run(mapOf(name to input))
             try {
                 val tensor = results[0] as? OnnxTensor
-                    ?: throw IllegalStateException("ONNX output is not a tensor")
+                    ?: throw VideoError.AnalysisFailed(
+                        IllegalStateException("ONNX output is not a tensor")
+                    )
                 val buffer = tensor.floatBuffer
-                    ?: throw IllegalStateException("ONNX output is not a float tensor")
+                    ?: throw VideoError.AnalysisFailed(
+                        IllegalStateException("ONNX output is not a float tensor")
+                    )
                 val output = FloatArray(buffer.remaining())
                 buffer.get(output)
                 return output

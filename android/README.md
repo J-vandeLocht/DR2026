@@ -176,7 +176,9 @@ the previous V-before-U/NV12 and BGR/RGB mismatch, so updated predictions can di
 color-distorted phone input and should be checked against the server pipeline.
 
 For an S23 before/after comparison, use the same video, model assets, and fps settings. Do one
-warm-up run, then run at least three times and keep the logs from `Download/DRRetina/`. The summary
+warm-up run, then run at least three times and keep the logs from
+`Android/data/com.example.drretina/files/logs/` (retrieve via `adb pull` or Device File Explorer).
+The summary
 reports total wall time and mean milliseconds per invocation for:
 
 - `decode (MediaCodec sequential)`: codec loop only, averaged over all decoded frames;
@@ -232,3 +234,85 @@ These optimizations introduce no quantization, model replacement, or input-resol
   deliberately left out of this minimal version.
 - The DR grading itself (DINOv3 + transformer) stays server-side; this app only does the
   pre-processing stage (crop + frame selection).
+
+## Robustness & fail-fast policy (v2)
+
+This version introduces a **fail-fast, no-silent-fallback** policy. When something goes wrong,
+the app stops and shows a clear error instead of producing potentially incorrect results.
+Supported fallbacks (e.g. I420 planar YUV for older devices) are explicitly logged with
+`[FALLBACK]` tags — they are never silent.
+
+### YUV format support (older phones)
+
+The decoder supports both major YUV 4:2:0 layouts found on Android devices:
+
+| Format | Layout | Devices | Log tag |
+|---|---|---|---|
+| **NV12/NV21** | Semi-planar (Y + interleaved UV/VU) | Modern Qualcomm, ARM Mali, Google | `[OPTIMIZATION]` fast path |
+| **I420/YV12** | Fully planar (Y + U + V separate) | Older Samsung, MediaTek, Spreadtrum, software decoders | `[FALLBACK]` compatibility path |
+
+The I420 path copies each plane respecting `rowStride` and `pixelStride` into a packed
+buffer before conversion. This is the **same correct conversion** as the original code —
+it is now explicitly logged so you can see which path was taken on each device.
+
+### Logging categories
+
+Logs use categorized tags for easy filtering:
+
+- `[INFO]` — general progress and state
+- `[FALLBACK]` — a compatibility code path was used (e.g. I420 YUV, duration fallback, rotation default)
+- `[OPTIMIZATION]` — a fast path or optimization is active (e.g. NV12 YUV, int8 models, frame filtering)
+- `[ERROR]` — something went wrong
+
+Device info (manufacturer, model, SDK, ABI, hardware) is logged at the start of each run
+to help diagnose device-specific issues.
+
+### What changed
+
+| Area | Before | After |
+|---|---|---|
+| **FPS detection** | Fell back to 30fps if metadata unavailable | Fails with `FpsUnavailable` — no guessing |
+| **FPS cross-check** | None | Metadata FPS and track FPS must agree within 0.5 |
+| **FPS constraint** | None | seg FPS <= cls FPS enforced by slider coupling + validation |
+| **YUV conversion** | NV12/NV21 + I420 (silent) | NV12/NV21 (logged as OPTIMIZATION) + I420 (logged as FALLBACK) |
+| **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
+| **Model variant** | int8 preferred silently | int8 vs fp32 choice logged as OPTIMIZATION/INFO |
+| **Video length** | Unlimited | Soft warning at 2min/3600 frames with resource estimates; no hard block. Pending queue guard (64 frames) prevents OOM |
+| **VFR videos** | Not detected | Detected via PTS delta analysis; fails with `VariableFrameRate` |
+| **Error handling** | `require()` / `IllegalStateException` crashes | Typed `VideoError` sealed class with user-friendly messages |
+| **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
+| **Log storage** | Public `Download/DRRetina/` (world-readable) | App-private `Android/data/.../files/logs/` |
+| **Log categories** | Plain text | Categorized: INFO / FALLBACK / OPTIMIZATION / ERROR |
+| **Orientation** | Activity destroyed on rotation, state lost | Locked to portrait via `screenOrientation="portrait"` — rotation not needed for this app |
+| **Playback timing** | `Thread.sleep()` only | Sleep + busy-wait last ~1ms for tighter pacing |
+| **Release build** | `isMinifyEnabled = false` | ProGuard/R8 enabled with keep rules for ONNX/OpenCV |
+| **Dimensions** | Validated during decode | Validated upfront in `probe()` — fails earlier |
+
+### Error types
+
+All failures are reported as `VideoError` subtypes with user-facing messages:
+
+- `ModelMissing` / `ModelInputMismatch` — model files absent or wrong input size
+- `OpenCVInitFailed` — native libraries won't load on this device
+- `NoVideoTrack` / `UnsupportedMimeType` — not a valid/supported video
+- `UnsupportedYuvFormat` / `UnsupportedYuvLayout` — decoder output format not supported
+- `InvalidFrameDimensions` / `InvalidCropRect` — malformed video geometry
+- `FpsUnavailable` — frame rate cannot be determined reliably
+- `VariableFrameRate` — VFR detected, re-encode to CFR
+- `UnsupportedRotation` — rotation not a multiple of 90°
+- `SegFpsExceedsClsFps` — seg FPS > cls FPS (breaks mask interpolation);
+  sliders enforce seg FPS <= cls FPS automatically
+- `PendingQueueOverflow` — too many cls frames waiting for seg masks (seg FPS << cls FPS);
+  suggests lowering cls FPS, raising seg FPS, or trimming the video
+- `OutOfMemoryDuringAnalysis` — OOM during processing; suggests lower fps, trimming,
+  lower resolution, or closing other apps
+- `NoPredictionsProduced` — no seg/cls results (empty/corrupted video)
+- `SegMaskSequenceBroken` — frames dropped or out of order
+
+### Result compatibility
+
+For videos that processed successfully with the previous version, the analysis results
+(predictions.csv values) are **identical**. The computation path — frame sampling, model
+inference, post-processing, normalization — is unchanged. Differences only appear when the
+old code would have silently produced wrong results (e.g., wrong FPS fallback, I420 color
+corruption); those cases now fail loudly instead.

@@ -13,13 +13,25 @@ internal object PlaybackPolicy {
     fun thresholdEnabled(busy: Boolean, hasResult: Boolean): Boolean = !busy || hasResult
 
     fun processingStep(sourceFps: Float, requestedFps: Float): Int {
-        require(sourceFps.isFinite() && sourceFps > 0f)
-        require(requestedFps.isFinite() && requestedFps > 0f)
+        if (!sourceFps.isFinite() || sourceFps <= 0f) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("sourceFps must be positive and finite, got $sourceFps")
+            )
+        }
+        if (!requestedFps.isFinite() || requestedFps <= 0f) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("requestedFps must be positive and finite, got $requestedFps")
+            )
+        }
         return (sourceFps / requestedFps).roundToInt().coerceAtLeast(1)
     }
 
     fun sampleCount(totalFrames: Int, step: Int): Int {
-        require(totalFrames >= 0 && step > 0)
+        if (totalFrames < 0 || step <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("totalFrames=$totalFrames, step=$step — both must be >= 0 / > 0")
+            )
+        }
         return ((totalFrames.toLong() + step - 1L) / step).toInt()
     }
 
@@ -29,9 +41,20 @@ internal object PlaybackPolicy {
         expectedSeg: Int,
         expectedCls: Int,
     ): Int {
-        require(completedSeg >= 0 && completedCls >= 0 && expectedSeg >= 0 && expectedCls >= 0)
+        if (completedSeg < 0 || completedCls < 0 || expectedSeg < 0 || expectedCls < 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException(
+                    "negative progress values: completedSeg=$completedSeg completedCls=$completedCls " +
+                        "expectedSeg=$expectedSeg expectedCls=$expectedCls"
+                )
+            )
+        }
         val expectedTotal = expectedSeg.toLong() + expectedCls.toLong()
-        require(expectedTotal > 0)
+        if (expectedTotal <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("expectedTotal must be > 0, got $expectedTotal")
+            )
+        }
         val completedTotal = completedSeg.toLong() + completedCls.toLong()
         return (100L * completedTotal / expectedTotal).coerceIn(0L, 99L).toInt()
     }
