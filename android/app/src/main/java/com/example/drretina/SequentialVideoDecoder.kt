@@ -3,7 +3,6 @@ package com.example.drretina
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.Image
-import android.media.ImageFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -51,6 +50,9 @@ class SequentialVideoDecoder(
 
     companion object {
         private const val TIMEOUT_US = 10_000L
+
+        /** android.media.ImageFormat.YUV_420_888 — inlined to avoid the import. */
+        private const val YUV_420_888 = 35
 
         private val SUPPORTED_MIME_PREFIXES = listOf(
             "video/avc",   // H.264
@@ -276,7 +278,7 @@ class SequentialVideoDecoder(
         outH: Int,
         squarePadding: Boolean,
     ): Bitmap {
-        if (image.format != ImageFormat.YUV_420_888) {
+        if (image.format != YUV_420_888) {
             throw VideoError.UnsupportedYuvFormat(image.format)
         }
         val w = image.width
