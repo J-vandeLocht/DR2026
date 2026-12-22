@@ -67,11 +67,14 @@ class SequentialVideoDecoder(
         private const val VFR_UPPER_TOLERANCE = 1.5
 
         private val SUPPORTED_MIME_PREFIXES = listOf(
-            "video/avc",   // H.264
-            "video/hevc",  // H.265
-            "video/vp8",
-            "video/vp9",
-            "video/av01",
+            "video/avc",        // H.264 / AVC
+            "video/hevc",       // H.265 / HEVC
+            "video/vp8",        // VP8
+            "video/vp9",        // VP9
+            "video/av01",       // AV1
+            "video/mp4v-es",    // MPEG-4 Part 2 (simple profile, older phones)
+            "video/3gpp",       // H.263 (3GPP, very old phones)
+            "video/x-vnd.on2.vp6", // VP6 (older Samsung/LG phones)
         )
 
         fun probe(context: Context, uri: Uri): VideoInfo {

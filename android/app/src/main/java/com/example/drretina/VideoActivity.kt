@@ -244,6 +244,50 @@ class VideoActivity : AppCompatActivity() {
         return Bitmap.createBitmap(bmp, 0, 0, bmp.width, bmp.height, matrix, true)
     }
 
+    /**
+     * Parses a frame rate string from metadata into a Float.
+     * Handles various formats seen across devices:
+     *   "30" → 30.0
+     *   "30.0" → 30.0
+     *   "30.000000" → 30.0
+     *   "30 fps" → 30.0
+     *   "30/1" → 30.0 (ratio format)
+     *   "30000/1001" → 29.97 (NTSC ratio)
+     * Returns null if the string cannot be parsed into a valid positive FPS.
+     */
+    private fun parseFpsString(raw: String?): Float? {
+        if (raw.isNullOrBlank()) return null
+        val trimmed = raw.trim()
+
+        // Try direct float parse first (handles "30", "30.0", "30.000000")
+        trimmed.toFloatOrNull()?.let {
+            if (it > 0f && it.isFinite()) return it
+        }
+
+        // Try ratio format "num/den" (e.g., "30000/1001" → 29.97)
+        if (trimmed.contains('/')) {
+            val parts = trimmed.split('/')
+            if (parts.size == 2) {
+                val num = parts[0].trim().toFloatOrNull()
+                val den = parts[1].trim().toFloatOrNull()
+                if (num != null && den != null && den > 0f) {
+                    val result = num / den
+                    if (result > 0f && result.isFinite()) return result
+                }
+            }
+        }
+
+        // Try extracting leading numeric portion (e.g., "30 fps" → "30")
+        val numericPrefix = trimmed.takeWhile { it.isDigit() || it == '.' }
+        if (numericPrefix.isNotEmpty()) {
+            numericPrefix.toFloatOrNull()?.let {
+                if (it > 0f && it.isFinite()) return it
+            }
+        }
+
+        return null
+    }
+
     private fun processVideo(uri: Uri) {
         val segFpsSel = (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         val clsFpsSel = (spinClsFps.selectedItem as String).toFloat().coerceAtLeast(1f)
@@ -316,7 +360,10 @@ class VideoActivity : AppCompatActivity() {
                     val fpsStr = meta.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_CAPTURE_FRAMERATE
                     )
-                    val metadataFps = fpsStr?.toFloatOrNull()?.takeIf { it > 0f && it.isFinite() }
+                    // Log the raw value for debugging — some devices return
+                    // unexpected formats like "30 fps" or "30/1" instead of "30.0".
+                    AppLog.log("fps raw metadata: '${fpsStr ?: "<null>"}'")
+                    val metadataFps = parseFpsString(fpsStr)
 
                     val rotationStr = meta.extractMetadata(
                         MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION
