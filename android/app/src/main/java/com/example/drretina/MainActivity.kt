@@ -9,12 +9,17 @@ import com.google.android.material.button.MaterialButton
 /**
  * Menu screen. Two pages:
  *   [Single frame] -> FrameActivity  (pick a photo, seg + lens crop + cls once)
- *   [Single video] -> VideoActivity  (whole mp4, seg once per second, replayable)
+ *   [Single video] -> VideoActivity  (whole mp4, selectable seg/cls fps, replayable)
  */
 class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // capture Java-level crashes/Errors on any thread into the run log (native
+        // SIGSEGV still kills silently, but the last AppLog line then shows the step)
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            AppLog.error("UNCAUGHT in thread ${t.name}", e)
+        }
         setContentView(R.layout.activity_main)
         setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
 
