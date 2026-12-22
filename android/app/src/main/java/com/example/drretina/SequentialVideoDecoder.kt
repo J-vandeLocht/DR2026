@@ -100,8 +100,14 @@ class SequentialVideoDecoder(
                 // Frame rate is returned as 0f when unavailable — the caller
                 // decides the fallback strategy (matching server convention:
                 // try metadata, try track, fall back to 30fps with a warning).
+                // Some devices store KEY_FRAME_RATE as Integer instead of Float,
+                // so we handle both types defensively.
                 val frameRate = if (format.containsKey(MediaFormat.KEY_FRAME_RATE)) {
-                    format.getFloat(MediaFormat.KEY_FRAME_RATE).takeIf { it.isFinite() && it > 0f } ?: 0f
+                    try {
+                        format.getFloat(MediaFormat.KEY_FRAME_RATE)
+                    } catch (_: ClassCastException) {
+                        format.getInteger(MediaFormat.KEY_FRAME_RATE).toFloat()
+                    }.takeIf { it.isFinite() && it > 0f } ?: 0f
                 } else {
                     0f
                 }
