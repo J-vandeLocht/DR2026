@@ -276,7 +276,7 @@ to help diagnose device-specific issues.
 | **YUV conversion** | NV12/NV21 + I420 (silent) | NV12/NV21 (logged as OPTIMIZATION) + I420 (logged as FALLBACK) |
 | **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
 | **Model variant** | int8 preferred silently | int8 vs fp32 choice logged as OPTIMIZATION/INFO |
-| **Video length** | Unlimited | Max 300s / 9000 frames — fails with `VideoTooLong` |
+| **Video length** | Unlimited | Soft warning at 2min/3600 frames with resource estimates; no hard block. Pending queue guard (64 frames) prevents OOM |
 | **VFR videos** | Not detected | Detected via PTS delta analysis; fails with `VariableFrameRate` |
 | **Error handling** | `require()` / `IllegalStateException` crashes | Typed `VideoError` sealed class with user-friendly messages |
 | **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
@@ -299,7 +299,10 @@ All failures are reported as `VideoError` subtypes with user-facing messages:
 - `FpsUnavailable` — frame rate cannot be determined reliably
 - `VariableFrameRate` — VFR detected, re-encode to CFR
 - `UnsupportedRotation` — rotation not a multiple of 90°
-- `VideoTooLong` — exceeds 300s / 9000 frames
+- `PendingQueueOverflow` — too many cls frames waiting for seg masks (seg FPS << cls FPS);
+  suggests lowering cls FPS, raising seg FPS, or trimming the video
+- `OutOfMemoryDuringAnalysis` — OOM during processing; suggests lower fps, trimming,
+  lower resolution, or closing other apps
 - `NoPredictionsProduced` — no seg/cls results (empty/corrupted video)
 - `SegMaskSequenceBroken` — frames dropped or out of order
 

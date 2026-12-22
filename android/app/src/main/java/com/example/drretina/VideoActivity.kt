@@ -227,6 +227,12 @@ class VideoActivity : AppCompatActivity() {
                 AppLog.log("prediction cache: ${dir.absolutePath}")
 
                 // ---- Metadata extraction — fail fast on missing/unreliable values ----
+                // Hoist key params so they're accessible in catch blocks for error reporting.
+                var oomDurationSec = 0.0
+                var oomNTotal = 0
+                var oomSegStep = 0
+                var oomClsStep = 0
+
                 val meta = MediaMetadataRetriever()
                 try {
                     meta.setDataSource(this, uri)
@@ -329,22 +335,27 @@ class VideoActivity : AppCompatActivity() {
                     }
 
                     val nTotal = (durationUs / 1_000_000.0 * fps).roundToInt().coerceAtLeast(1)
-
-                    // ---- Video length limit — reject excessive durations upfront ----
                     val durationSec = durationUs / 1_000_000.0
-                    if (durationSec > MAX_DURATION_SEC || nTotal > MAX_FRAMES) {
-                        throw VideoError.VideoTooLong(
-                            durationSec,
-                            MAX_DURATION_SEC,
-                            nTotal,
-                            MAX_FRAMES,
-                        )
-                    }
 
                     val step = PlaybackPolicy.processingStep(fps, clsFpsSel)
                     val segStep = PlaybackPolicy.processingStep(fps, segFpsSel)
                     val nFrames = PlaybackPolicy.sampleCount(nTotal, step)
                     val nSeg = PlaybackPolicy.sampleCount(nTotal, segStep)
+
+                    // Store for OOM error reporting in catch block.
+                    oomDurationSec = durationSec
+                    oomNTotal = nTotal
+                    oomSegStep = segStep
+                    oomClsStep = step
+
+                    // ---- Soft warning for long videos — estimate and inform, don't block ----
+                    // Compute estimated resource usage so the user can make an informed decision.
+                    val estimatedPendingMax = calculateMaxPending(segStep, step)
+                    val estimatedPendingMemKiB = estimatedPendingMax * padSide * padSide * 3 / 1024
+                    val estimatedCsvKiB = (nSeg * 80 + nFrames * 120) / 1024  // rough bytes/row
+                    val estimatedSegInferences = nSeg
+                    val estimatedClsInferences = nFrames
+
                     AppLog.log(
                         "params: analysisDecode=${decodeW}x${decodeH} " +
                             "analysisFrame=${frameW}x${frameH} padded=${padSide}x${padSide} " +
@@ -354,6 +365,40 @@ class VideoActivity : AppCompatActivity() {
                             "(~${fps / segStep}fps, expectedSeg=$nSeg) step=$step " +
                             "(~${fps / step}fps, expectedCls=$nFrames)"
                     )
+                    AppLog.log(
+                        "estimate: duration=${"%.1f".format(durationSec)}s frames=$nTotal " +
+                            "seg=$estimatedSegInferences cls=$estimatedClsInferences " +
+                            "maxPending=$estimatedPendingMax (~${estimatedPendingMemKiB}KiB) " +
+                            "csv/~${estimatedCsvKiB}KiB"
+                    )
+
+                    // Warn (but don't block) if the video is large.
+                    if (durationSec > WARN_DURATION_SEC || nTotal > WARN_FRAMES) {
+                        AppLog.fallback(
+                            "large video: ${"%.1f".format(durationSec)}s/$nTotal frames " +
+                                "exceeds soft warning threshold (${WARN_DURATION_SEC}s/${WARN_FRAMES})"
+                        )
+                        runOnUiThread {
+                            if (!destroyed) {
+                                txtTimings.text =
+                                    "Long video (${"%.0f".format(durationSec / 60)}min, ~$nTotal frames)\n" +
+                                    "Estimated: $estimatedSegInferences seg + $estimatedClsInferences cls inferences\n" +
+                                    "Memory: ~${estimatedPendingMemKiB}KiB pending + ~${estimatedCsvKiB}KiB CSV\n" +
+                                    "Processing will continue — if it fails, try lower fps or trim the video."
+                            }
+                        }
+                    }
+
+                    // Fail fast if the pending queue would be unreasonably large.
+                    // This happens when seg FPS is much lower than cls FPS.
+                    if (estimatedPendingMax > MAX_PENDING_FRAMES) {
+                        throw VideoError.PendingQueueOverflow(
+                            estimatedPendingMax,
+                            MAX_PENDING_FRAMES,
+                            segStep,
+                            step,
+                        )
+                    }
 
                     val predictionsFile = File(dir, "predictions.csv")
                     val predictionWriter = PredictionCsvWriter(predictionsFile)
@@ -550,6 +595,18 @@ class VideoActivity : AppCompatActivity() {
                                     if (isSeg) {
                                         processCls(frame)
                                     } else {
+                                        // Runtime guard: fail if pending queue grows beyond safe limit.
+                                        // This catches cases where the pre-estimation was wrong
+                                        // (e.g., decoder delivered frames out of order).
+                                        if (pending.size >= MAX_PENDING_FRAMES) {
+                                            work.release()
+                                            throw VideoError.PendingQueueOverflow(
+                                                pending.size + 1,
+                                                MAX_PENDING_FRAMES,
+                                                segStep,
+                                                step,
+                                            )
+                                        }
                                         pending.addLast(frame)
                                         workTransferred = true
                                     }
@@ -640,6 +697,26 @@ class VideoActivity : AppCompatActivity() {
                 } finally {
                     meta.release()
                 }
+            } catch (e: OutOfMemoryError) {
+                if (destroyed) return@Thread
+                lastResult = null
+                clearAnnotationCache()
+                AppLog.error("processVideo OOM after ${elapsedS()}s", e)
+                val oomError = if (oomNTotal > 0) {
+                    VideoError.OutOfMemoryDuringAnalysis(
+                        oomDurationSec, oomNTotal, oomSegStep, oomClsStep
+                    )
+                } else {
+                    VideoError.AnalysisFailed(e)
+                }
+                runOnUiThread {
+                    if (!destroyed) {
+                        stopPlayback()
+                        setBusy(false)
+                        txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                        txtResult.text = oomError.message ?: "Out of memory"
+                    }
+                }
             } catch (e: VideoError) {
                 if (destroyed) return@Thread
                 lastResult = null
@@ -663,7 +740,8 @@ class VideoActivity : AppCompatActivity() {
                         stopPlayback()
                         setBusy(false)
                         txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-                        txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
+                        txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}\n" +
+                            "If this persists, try lower fps settings or a shorter video."
                     }
                 }
             } finally {
@@ -956,6 +1034,27 @@ class VideoActivity : AppCompatActivity() {
         spinThreshold.isEnabled = PlaybackPolicy.thresholdEnabled(busy, hasResult)
     }
 
+    /**
+     * Calculates the maximum number of cls-only frames that can be pending
+     * between two consecutive seg frames. These frames hold BGR mats in memory
+     * while waiting for the next seg mask.
+     *
+     * With segStep=6, clsStep=2: frames at idx%6==0 are seg+cls, idx%2==0 are cls.
+     * Between seg frames (6 apart), cls-only frames are at +2, +4 → 2 pending max.
+     */
+    private fun calculateMaxPending(segStep: Int, clsStep: Int): Int {
+        if (segStep <= clsStep) return 0  // every cls frame is also a seg frame
+        var maxPending = 0
+        var currentPending = 0
+        for (i in 1 until segStep) {
+            if (i % clsStep == 0) {
+                currentPending++
+                if (currentPending > maxPending) maxPending = currentPending
+            }
+        }
+        return maxPending
+    }
+
     private companion object {
         const val MODEL_INPUT = 128
         const val PLAYBACK_SIZE = 512
@@ -963,10 +1062,16 @@ class VideoActivity : AppCompatActivity() {
         const val DEFAULT_CLS_FPS_INDEX = 5
         const val DEFAULT_THRESHOLD_INDEX = 9
 
-        /** Maximum video duration in seconds (5 minutes). */
-        const val MAX_DURATION_SEC = 300
+        /** Soft warning threshold — videos beyond this get a heads-up but still process. */
+        const val WARN_DURATION_SEC = 120  // 2 minutes
+        const val WARN_FRAMES = 3600       // 2 minutes at 30fps
 
-        /** Maximum total frames (5 minutes at 30fps = 9000 frames). */
-        const val MAX_FRAMES = 9000
+        /**
+         * Hard limit on pending cls frames waiting for a seg mask.
+         * Each pending frame holds a 128×128×3 BGR mat (~48 KiB).
+         * 64 frames × 48 KiB ≈ 3 MiB — well within safe limits.
+         * Exceeding this means seg FPS is too low relative to cls FPS.
+         */
+        const val MAX_PENDING_FRAMES = 64
     }
 }

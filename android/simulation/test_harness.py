@@ -127,26 +127,44 @@ def extractionProgress(completedSeg, completedCls, expectedSeg, expectedCls) -> 
     return max(0, min(99, int(100 * completedTotal / expectedTotal)))
 
 # ============================================================================
-# Mirror of video length limit from VideoActivity.kt
+# Mirror of soft warning + pending queue limit from VideoActivity.kt
 # ============================================================================
 
-MAX_DURATION_SEC = 300
-MAX_FRAMES = 9000
+WARN_DURATION_SEC = 120  # 2 minutes
+WARN_FRAMES = 3600       # 2 minutes at 30fps
+MAX_PENDING_FRAMES = 64
 
-class VideoTooLong(VideoError):
-    def __init__(self, durationSec, maxSec, estimatedFrames, maxFrames):
+class PendingQueueOverflow(VideoError):
+    def __init__(self, queueSize, maxSize, segStep, clsStep):
         super().__init__(
-            f"Video is too long ({durationSec:.1f}s, ~{estimatedFrames} frames). "
-            f"Maximum supported: {maxSec}s / {maxFrames} frames."
+            f"Too many frames waiting for segmentation ({queueSize} > {maxSize}). "
+            f"segStep={segStep}, clsStep={clsStep}. "
+            f"Try: lower cls FPS, raise seg FPS, or trim the video."
         )
 
-def checkVideoLength(durationUs: int, fps: float) -> Tuple[int, float]:
-    """Mirror of the length check in VideoActivity.processVideo"""
-    durationSec = durationUs / 1_000_000.0
-    nTotal = max(1, round(durationSec * fps))
-    if durationSec > MAX_DURATION_SEC or nTotal > MAX_FRAMES:
-        raise VideoTooLong(durationSec, MAX_DURATION_SEC, nTotal, MAX_FRAMES)
-    return nTotal, durationSec
+def calculateMaxPending(segStep: int, clsStep: int) -> int:
+    """Mirror of VideoActivity.calculateMaxPending"""
+    if segStep <= clsStep:
+        return 0
+    maxPending = 0
+    currentPending = 0
+    for i in range(1, segStep):
+        if i % clsStep == 0:
+            currentPending += 1
+            if currentPending > maxPending:
+                maxPending = currentPending
+    return maxPending
+
+def checkPendingQueue(segStep: int, clsStep: int) -> int:
+    """Returns max pending, raises if exceeds limit."""
+    maxPending = calculateMaxPending(segStep, clsStep)
+    if maxPending > MAX_PENDING_FRAMES:
+        raise PendingQueueOverflow(maxPending, MAX_PENDING_FRAMES, segStep, clsStep)
+    return maxPending
+
+def shouldWarnLongVideo(durationSec: float, nTotal: int) -> bool:
+    """Mirror of soft warning check — returns True if warning should be shown."""
+    return durationSec > WARN_DURATION_SEC or nTotal > WARN_FRAMES
 
 # ============================================================================
 # Mirror of VFR detection from SequentialVideoDecoder.kt
@@ -510,48 +528,77 @@ def _():
 # ============================================================================
 
 print("\n" + "=" * 70)
-print("VIDEO LENGTH LIMIT — 5min / 9000 frames")
+print("SOFT WARNING + PENDING QUEUE — No Hard Length Limit")
 print("=" * 70)
 
-@test("30s @ 30fps -> OK (900 frames)")
+@test("30s @ 30fps -> no warning (900 frames < 3600)")
 def _():
-    nTotal, dur = checkVideoLength(30_000_000, 30.0)
-    assertEqual(nTotal, 900)
-    assertEqual(dur, 30.0)
+    assertTrue(not shouldWarnLongVideo(30.0, 900))
 
-@test("5min @ 30fps -> OK (9000 frames, exactly at limit)")
+@test("2min @ 30fps -> no warning (exactly at threshold)")
 def _():
-    nTotal, dur = checkVideoLength(300_000_000, 30.0)
-    assertEqual(nTotal, 9000)
-    assertEqual(dur, 300.0)
+    assertTrue(not shouldWarnLongVideo(120.0, 3600))
 
-@test("5min + 1s @ 30fps -> VideoTooLong")
+@test("3min @ 30fps -> warning shown (5400 frames > 3600)")
 def _():
-    assertRaises(VideoTooLong, checkVideoLength, 301_000_000, 30.0)
+    assertTrue(shouldWarnLongVideo(180.0, 5400))
 
-@test("4min @ 60fps -> VideoTooLong (14400 frames > 9000)")
+@test("10min @ 30fps -> warning shown, but NOT blocked")
 def _():
-    assertRaises(VideoTooLong, checkVideoLength, 240_000_000, 60.0)
+    assertTrue(shouldWarnLongVideo(600.0, 18000))
 
-@test("2.5min @ 60fps -> OK (9000 frames, exactly at limit)")
+@test("calculateMaxPending: segStep=6, clsStep=2 -> 2 pending")
 def _():
-    nTotal, dur = checkVideoLength(150_000_000, 60.0)
-    assertEqual(nTotal, 9000)
+    assertEqual(calculateMaxPending(6, 2), 2)
 
-@test("10min @ 15fps -> VideoTooLong (duration > 300s)")
+@test("calculateMaxPending: segStep=6, clsStep=6 -> 0 pending (same step)")
 def _():
-    assertRaises(VideoTooLong, checkVideoLength, 600_000_000, 15.0)
+    assertEqual(calculateMaxPending(6, 6), 0)
 
-@test("299s @ 30fps -> OK (8970 frames)")
+@test("calculateMaxPending: segStep=30, clsStep=1 -> 29 pending")
 def _():
-    nTotal, dur = checkVideoLength(299_000_000, 30.0)
-    assertEqual(nTotal, 8970)
-    assertTrue(nTotal <= MAX_FRAMES)
+    assertEqual(calculateMaxPending(30, 1), 29)
 
-@test("1s @ 30fps -> OK (30 frames)")
+@test("calculateMaxPending: segStep=1, clsStep=1 -> 0 pending")
 def _():
-    nTotal, dur = checkVideoLength(1_000_000, 30.0)
-    assertEqual(nTotal, 30)
+    assertEqual(calculateMaxPending(1, 1), 0)
+
+@test("Pending OK: segStep=6, clsStep=2 -> 2 <= 64")
+def _():
+    assertEqual(checkPendingQueue(6, 2), 2)
+
+@test("Pending OK: segStep=30, clsStep=2 -> 14 <= 64")
+def _():
+    assertEqual(checkPendingQueue(30, 2), 14)
+
+@test("Pending OVERFLOW: segStep=300, clsStep=1 -> 299 > 64")
+def _():
+    assertRaises(PendingQueueOverflow, checkPendingQueue, 300, 1)
+
+@test("Pending OVERFLOW: segStep=130, clsStep=1 -> 129 > 64")
+def _():
+    assertRaises(PendingQueueOverflow, checkPendingQueue, 130, 1)
+
+@test("Pending edge: segStep=65, clsStep=1 -> 64 == limit (OK)")
+def _():
+    assertEqual(checkPendingQueue(65, 1), 64)
+
+@test("Pending edge: segStep=66, clsStep=1 -> 65 > 64 (OVERFLOW)")
+def _():
+    assertRaises(PendingQueueOverflow, checkPendingQueue, 66, 1)
+
+@test("Realistic: 30fps, seg=1fps (segStep=30), cls=30fps (clsStep=1) -> 29 pending OK")
+def _():
+    # 1 seg fps on 30fps video = segStep=30, 30 cls fps = clsStep=1
+    # 29 pending frames × 48KiB = ~1.4 MiB — acceptable
+    assertEqual(checkPendingQueue(30, 1), 29)
+
+@test("Extreme: 30fps, seg=1fps (segStep=30), cls=30fps but video is 10min -> still OK")
+def _():
+    # Pending queue depends on step ratio, NOT video length
+    assertEqual(checkPendingQueue(30, 1), 29)
+    # 10min video would trigger soft warning but not block
+    assertTrue(shouldWarnLongVideo(600.0, 18000))
 
 # ============================================================================
 # TESTS: VFR detection
@@ -919,31 +966,29 @@ def _():
     assertEqual(nSeg, 90)
     assertEqual(nCls, 360)
 
-@test("Max length: 300s @ 30fps, seg=5fps, cls=15fps")
+@test("Long video: 10min @ 30fps, seg=5fps, cls=15fps -> processes (with warning)")
 def _():
     fps = 30.0
-    durationUs = 300_000_000
-    nTotal, _ = checkVideoLength(durationUs, fps)  # 9000
+    durationSec = 600.0
+    nTotal = round(durationSec * fps)  # 18000
     segStep = processingStep(fps, 5.0)   # 6
     clsStep = processingStep(fps, 15.0)  # 2
-    nSeg = sampleCount(nTotal, segStep)   # 1500
-    nCls = sampleCount(nTotal, clsStep)   # 4500
+    nSeg = sampleCount(nTotal, segStep)   # 3000
+    nCls = sampleCount(nTotal, clsStep)   # 9000
 
-    assertEqual(nTotal, 9000)
-    assertEqual(nSeg, 1500)
-    assertEqual(nCls, 4500)
+    assertEqual(nTotal, 18000)
+    assertEqual(nSeg, 3000)
+    assertEqual(nCls, 9000)
 
-    # Memory estimate for pending frames (worst case: cls-only frames waiting for seg)
-    # With segStep=6, clsStep=2: pattern is [seg+cls, cls, cls, cls, cls, cls, seg+cls, ...]
-    # Max pending = 4 cls-only frames between seg frames
-    # Each pending frame = 128x128x3 bytes (BGR) = 49152 bytes
-    maxPending = segStep - 1  # at most segStep-1 cls-only frames between seg frames
-    # Actually: frames where idx%6==0 are seg+cls, idx%2==0 are cls
-    # Between seg frames (6 apart), cls-only frames are at +2, +4 -> 2 pending max
-    pendingBetweenSeg = len([i for i in range(1, segStep) if i % clsStep == 0])
-    memoryBytes = pendingBetweenSeg * 128 * 128 * 3
-    print(f"       max pending frames between seg: {pendingBetweenSeg}, memory: {memoryBytes / 1024:.0f} KiB")
-    assertTrue(pendingBetweenSeg <= 4, f"too many pending: {pendingBetweenSeg}")
+    # Soft warning triggered but processing continues
+    assertTrue(shouldWarnLongVideo(durationSec, nTotal))
+
+    # Pending queue is fine (depends on step ratio, not duration)
+    maxPending = calculateMaxPending(segStep, clsStep)
+    assertEqual(maxPending, 2)
+    memoryKiB = maxPending * 128 * 128 * 3 / 1024
+    print(f"       10min video: max pending={maxPending}, memory={memoryKiB:.0f} KiB (constant!)")
+    assertTrue(memoryKiB < 200, "pending memory should stay bounded")
 
 # ============================================================================
 # TESTS: CSV round-trip simulation

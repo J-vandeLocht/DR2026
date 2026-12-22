@@ -67,9 +67,11 @@ VIDEOS = {
     "Fundus video 4K 1min": {"w": 3840, "h": 2160, "fps": 30.0, "dur_s": 60, "rotation": 0},
     "Portrait video 5min": {"w": 1080, "h": 1920, "fps": 30.0, "dur_s": 300, "rotation": 0},
     "Rotated video 90°": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 90},
-    "Too long (6min)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 360, "rotation": 0},
+    "Long video (10min)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 600, "rotation": 0},
     "High fps 60fps 4min": {"w": 1920, "h": 1080, "fps": 60.0, "dur_s": 240, "rotation": 0},
     "VFR iPhone video": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 30, "rotation": 0, "vfr": True},
+    "Max fps ratio (seg=1, cls=30)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 0, "seg_fps": 1, "cls_fps": 30},
+    "Hypothetical 120fps (seg=1, cls=30)": {"w": 1920, "h": 1080, "fps": 120.0, "dur_s": 30, "rotation": 0, "seg_fps": 1, "cls_fps": 30},
 }
 
 def simulate(device_name, video_name):
@@ -101,14 +103,39 @@ def simulate(device_name, video_name):
     log("INFO", f"fps source: MediaMetadataRetriever={dev['fps_meta']}")
     log("OPTIMIZATION", f"fps cross-check passed: metadata={dev['fps_meta']} track={dev['fps_track']}")
 
-    # ─── Duration/length check ───
+    # ─── Duration/length check — soft warning, not a hard block ───
     dur_us = vid["dur_s"] * 1_000_000
     nTotal = round(vid["dur_s"] * vid["fps"])
-    if vid["dur_s"] > 300 or nTotal > 9000:
-        log("ERROR", f"VideoTooLong: {vid['dur_s']}s, ~{nTotal} frames (max: 300s / 9000 frames)")
-        result(False, f"FAILED — video exceeds 5min/9000 frame limit")
+
+    segFpsSel = vid.get("seg_fps", 5.0)
+    clsFpsSel = vid.get("cls_fps", 15.0)
+    segStep = max(1, round(vid["fps"] / segFpsSel))
+    clsStep = max(1, round(vid["fps"] / clsFpsSel))
+
+    # Calculate max pending frames
+    maxPending = 0
+    if segStep > clsStep:
+        current = 0
+        for i in range(1, segStep):
+            if i % clsStep == 0:
+                current += 1
+                maxPending = max(maxPending, current)
+
+    # Check pending queue limit (the real safety guard)
+    if maxPending > 64:
+        log("ERROR", f"PendingQueueOverflow: {maxPending} > 64 (segStep={segStep}, clsStep={clsStep})")
+        log("ERROR", "  Try: lower cls FPS, raise seg FPS, or trim the video")
+        result(False, "FAILED — pending queue would exceed safe limit")
         return
-    log("INFO", f"duration: {vid['dur_s']}s, ~{nTotal} frames (within limit)")
+
+    # Soft warning for long videos (doesn't block)
+    if vid["dur_s"] > 120 or nTotal > 3600:
+        log("FALLBACK", f"large video: {vid['dur_s']}s/{nTotal} frames exceeds soft warning (120s/3600)")
+        log("INFO", f"  Estimated: {nTotal // segStep} seg + {nTotal // clsStep} cls inferences")
+        log("INFO", f"  Memory: ~{maxPending * 48}KiB pending (constant regardless of length)")
+        log("INFO", "  Processing will continue — if it fails, try lower fps or trim")
+    else:
+        log("INFO", f"duration: {vid['dur_s']}s, ~{nTotal} frames")
 
     # ─── VFR check ───
     if vid.get("vfr"):
@@ -139,8 +166,6 @@ def simulate(device_name, video_name):
     log("INFO", f"geometry: content={fw}x{fh} at ({xoff},{yoff}) in {model_size}x{model_size} padded square")
 
     # ─── Frame sampling ───
-    segStep = max(1, round(vid["fps"] / 5.0))
-    clsStep = max(1, round(vid["fps"] / 15.0))
     nSeg = (nTotal + segStep - 1) // segStep
     nCls = (nTotal + clsStep - 1) // clsStep
     log("OPTIMIZATION", f"analysis decode: {model_size}x{model_size} square-padded, frame filter segStep={segStep} step={clsStep}")
@@ -183,13 +208,13 @@ simulate("Pixel 8 (modern Qualcomm)", "Fundus video 4K 1min")
 # Scenario 7: Rotated video
 simulate("Pixel 8 (modern Qualcomm)", "Rotated video 90°")
 
-# Scenario 8: Exactly at 5min limit
+# Scenario 8: 5min video → warning shown but processes
 simulate("Pixel 8 (modern Qualcomm)", "Portrait video 5min")
 
-# Scenario 9: Too long → should FAIL
-simulate("Pixel 8 (modern Qualcomm)", "Too long (6min)")
+# Scenario 9: 10min video → warning shown but processes (no hard limit!)
+simulate("Pixel 8 (modern Qualcomm)", "Long video (10min)")
 
-# Scenario 10: 60fps 4min → exceeds frame limit → should FAIL
+# Scenario 10: 60fps 4min → warning shown but processes
 simulate("Pixel 8 (modern Qualcomm)", "High fps 60fps 4min")
 
 # Scenario 11: VFR video → should FAIL
@@ -198,13 +223,21 @@ simulate("Pixel 8 (modern Qualcomm)", "VFR iPhone video")
 # Scenario 12: Emulator with software decoder (I420)
 simulate("Emulator (software decoder)", "Fundus video 1080p 30s")
 
+# Scenario 13: Max fps ratio from spinner (seg=1, cls=30 on 30fps) → 29 pending, OK
+simulate("Pixel 8 (modern Qualcomm)", "Max fps ratio (seg=1, cls=30)")
+
+# Scenario 14: Hypothetical 120fps source → segStep=120, clsStep=4 → 29 pending, still OK
+simulate("Pixel 8 (modern Qualcomm)", "Hypothetical 120fps (seg=1, cls=30)")
+
 print(f"\n{C.BOLD}{'=' * 72}{C.RESET}")
 print(f"{C.BOLD}  Summary{C.RESET}")
 print(f"{C.BOLD}{'=' * 72}{C.RESET}")
 print(f""
       f"  {C.GREEN}✓{C.RESET} Modern phones (NV12/NV21): fast path, full speed\n"
       f"  {C.YELLOW}⚠{C.RESET}  Older phones (I420): fallback path, slightly slower but correct\n"
+      f"  {C.YELLOW}⚠{C.RESET}  Long videos (>2min): soft warning shown, processing continues\n"
       f"  {C.RED}✗{C.RESET} Missing FPS metadata: fails loudly (no silent 30fps guess)\n"
-      f"  {C.RED}✗{C.RESET} Videos > 5min or > 9000 frames: rejected upfront\n"
       f"  {C.RED}✗{C.RESET} VFR videos: detected and rejected\n"
-      f"  {C.RED}✗{C.RESET} FPS mismatch > 0.5: rejected (unreliable metadata)\n")
+      f"  {C.RED}✗{C.RESET} FPS mismatch > 0.5: rejected (unreliable metadata)\n"
+      f"  {C.DIM}  Pending queue guard (64 frames) prevents OOM from extreme fps ratios\n"
+      f"  {C.DIM}  No hard duration limit — memory stays bounded by design.{C.RESET}\n")
