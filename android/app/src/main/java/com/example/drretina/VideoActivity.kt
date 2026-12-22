@@ -278,6 +278,14 @@ class VideoActivity : AppCompatActivity() {
             runOnUiThread {
                 if (!destroyed) txtTimings.text = getString(R.string.log_writing, logPath)
             }
+
+            // Hoist key params before the try block so they're accessible in catch blocks.
+            // (Kotlin scopes try-block variables to the block only, unlike Java.)
+            var oomDurationSec = 0.0
+            var oomNTotal = 0
+            var oomSegStep = 0
+            var oomClsStep = 0
+
             try {
                 val dir = File(cacheDir, "video_annotations/run_${System.nanoTime()}")
                 if (!dir.mkdirs() && !dir.isDirectory) {
@@ -289,12 +297,6 @@ class VideoActivity : AppCompatActivity() {
                 AppLog.log("prediction cache: ${dir.absolutePath}")
 
                 // ---- Metadata extraction — fail fast on missing/unreliable values ----
-                // Hoist key params so they're accessible in catch blocks for error reporting.
-                var oomDurationSec = 0.0
-                var oomNTotal = 0
-                var oomSegStep = 0
-                var oomClsStep = 0
-
                 val meta = MediaMetadataRetriever()
                 try {
                     meta.setDataSource(this, uri)
