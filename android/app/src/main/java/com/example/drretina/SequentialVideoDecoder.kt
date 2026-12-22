@@ -3,6 +3,7 @@ package com.example.drretina
 import android.content.Context
 import android.graphics.Bitmap
 import android.media.Image
+import android.media.ImageFormat
 import android.media.MediaCodec
 import android.media.MediaExtractor
 import android.media.MediaFormat
@@ -51,8 +52,19 @@ class SequentialVideoDecoder(
     companion object {
         private const val TIMEOUT_US = 10_000L
 
-        /** android.media.ImageFormat.YUV_420_888 — inlined to avoid the import. */
-        private const val YUV_420_888 = 35
+        /**
+         * VFR detection tolerances, expressed as multipliers of the baseline
+         * PTS delta. A frame is flagged as variable frame rate if its delta
+         * falls below VFR_LOWER_TOLERANCE × baseline or above
+         * VFR_UPPER_TOLERANCE × baseline.
+         *
+         * These values accommodate minor timestamp jitter from hardware
+         * decoders while still catching genuine frame rate changes.
+         * 0.5 = delta less than half the baseline (frame came too fast)
+         * 1.5 = delta more than 1.5× the baseline (frame came too slow)
+         */
+        private const val VFR_LOWER_TOLERANCE = 0.5
+        private const val VFR_UPPER_TOLERANCE = 1.5
 
         private val SUPPORTED_MIME_PREFIXES = listOf(
             "video/avc",   // H.264
@@ -205,12 +217,15 @@ class SequentialVideoDecoder(
                         pendingIndex = index
 
                         // VFR detection: track PTS deltas across decoded frames.
+                        // A frame is flagged as VFR if its PTS delta deviates from
+                        // the established baseline by more than the tolerance range.
                         if (lastPtsUs >= 0) {
                             val delta = pendingPtsUs - lastPtsUs
                             if (ptsDeltaUs < 0) {
                                 ptsDeltaUs = delta
                             } else if (delta > 0 &&
-                                (delta < ptsDeltaUs * 0.5 || delta > ptsDeltaUs * 1.5)
+                                (delta < ptsDeltaUs * VFR_LOWER_TOLERANCE ||
+                                 delta > ptsDeltaUs * VFR_UPPER_TOLERANCE)
                             ) {
                                 vfrDetected = true
                             }
@@ -278,7 +293,7 @@ class SequentialVideoDecoder(
         outH: Int,
         squarePadding: Boolean,
     ): Bitmap {
-        if (image.format != YUV_420_888) {
+        if (image.format != ImageFormat.YUV_420_888) {
             throw VideoError.UnsupportedYuvFormat(image.format)
         }
         val w = image.width

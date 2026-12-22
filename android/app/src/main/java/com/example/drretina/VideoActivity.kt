@@ -338,7 +338,7 @@ class VideoActivity : AppCompatActivity() {
 
                     // Cross-check: metadata FPS and track FPS must agree within tolerance.
                     // A mismatch indicates unreliable metadata — fail rather than guess.
-                    if (kotlin.math.abs(fps - vinfo.frameRate) > 0.5f) {
+                    if (kotlin.math.abs(fps - vinfo.frameRate) > FPS_CROSSCHECK_TOLERANCE) {
                         throw VideoError.AnalysisFailed(
                             IllegalStateException(
                                 "FPS mismatch: metadata=$fps, track=${vinfo.frameRate}. " +
@@ -1141,6 +1141,14 @@ class VideoActivity : AppCompatActivity() {
         /** Soft warning threshold — videos beyond this get a heads-up but still process. */
         const val WARN_DURATION_SEC = 120  // 2 minutes
         const val WARN_FRAMES = 3600       // 2 minutes at 30fps
+
+        /**
+         * Maximum allowed difference between MediaMetadataRetriever FPS and
+         * MediaExtractor track FPS. Accounts for rounding differences in how
+         * the two APIs report fractional frame rates (e.g., 29.97 vs 30.0).
+         * A larger mismatch indicates unreliable metadata.
+         */
+        const val FPS_CROSSCHECK_TOLERANCE = 0.5f
 
         /**
          * Hard limit on pending cls frames waiting for a seg mask.

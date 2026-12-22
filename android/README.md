@@ -283,7 +283,7 @@ to help diagnose device-specific issues.
 | **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
 | **Log storage** | Public `Download/DRRetina/` (world-readable) | App-private `Android/data/.../files/logs/` |
 | **Log categories** | Plain text | Categorized: INFO / FALLBACK / OPTIMIZATION / ERROR |
-| **Config changes** | Activity destroyed on rotation, state lost | `configChanges` in manifest preserves state |
+| **Orientation** | Activity destroyed on rotation, state lost | Locked to portrait via `screenOrientation="portrait"` — rotation not needed for this app |
 | **Playback timing** | `Thread.sleep()` only | Sleep + busy-wait last ~1ms for tighter pacing |
 | **Release build** | `isMinifyEnabled = false` | ProGuard/R8 enabled with keep rules for ONNX/OpenCV |
 | **Dimensions** | Validated during decode | Validated upfront in `probe()` — fails earlier |
