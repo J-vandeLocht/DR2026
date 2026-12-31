@@ -89,19 +89,26 @@ def simulate(device_name, video_name):
     log("OPTIMIZATION" if "int8" in dev.get("model", "int8") else "INFO",
         f"seg model: using {'int8 quantized' if 'int8' in dev.get('model', 'int8') else 'fp32'} variant")
 
-    # ─── FPS check ───
-    if dev["fps_meta"] is None:
-        log("ERROR", "FpsUnavailable: Could not determine frame rate from metadata")
-        result(False, "FAILED — FPS metadata unavailable, no fallback to guessed value")
-        return
-
-    fps_diff = abs(dev["fps_meta"] - dev["fps_track"])
-    if fps_diff > 0.5:
-        log("ERROR", f"FPS mismatch: metadata={dev['fps_meta']}, track={dev['fps_track']}")
-        result(False, "FAILED — FPS mismatch exceeds 0.5 tolerance")
-        return
-    log("INFO", f"fps source: MediaMetadataRetriever={dev['fps_meta']}")
-    log("OPTIMIZATION", f"fps cross-check passed: metadata={dev['fps_meta']} track={dev['fps_track']}")
+    # ─── FPS source cascade ───
+    metadata_fps = dev["fps_meta"]
+    track_fps = dev["fps_track"]
+    if metadata_fps is not None and track_fps:
+        fps_diff = abs(metadata_fps - track_fps)
+        if fps_diff > 0.5:
+            log("FALLBACK", f"fps mismatch: metadata={metadata_fps}, track={track_fps}; using metadata")
+        else:
+            log("OPTIMIZATION", f"fps cross-check passed: metadata={metadata_fps} track={track_fps}")
+        fps = metadata_fps
+        log("INFO", f"fps source: MediaMetadataRetriever={fps}")
+    elif metadata_fps is not None:
+        fps = metadata_fps
+        log("INFO", f"fps source: MediaMetadataRetriever={fps} (track FPS unavailable)")
+    elif track_fps:
+        fps = track_fps
+        log("FALLBACK", f"fps metadata unavailable, using track FPS={fps}")
+    else:
+        fps = 30.0
+        log("FALLBACK", "fps unavailable from metadata and track, falling back to 30.0")
 
     # ─── FPS constraint: seg FPS <= cls FPS ───
     segFpsSel = vid.get("seg_fps", 5.0)
@@ -243,9 +250,9 @@ print(f""
       f"  {C.GREEN}✓{C.RESET} Modern phones (NV12/NV21): fast path, full speed\n"
       f"  {C.YELLOW}⚠{C.RESET}  Older phones (I420): fallback path, slightly slower but correct\n"
       f"  {C.YELLOW}⚠{C.RESET}  Long videos (>2min): soft warning shown, processing continues\n"
-      f"  {C.RED}✗{C.RESET} Missing FPS metadata: fails loudly (no silent 30fps guess)\n"
+      f"  {C.YELLOW}⚠{C.RESET}  Missing FPS metadata: track/30fps fallback is logged\n"
       f"  {C.RED}✗{C.RESET} VFR videos: detected and rejected\n"
-      f"  {C.RED}✗{C.RESET} FPS mismatch > 0.5: rejected (unreliable metadata)\n"
+      f"  {C.YELLOW}⚠{C.RESET}  FPS mismatch > 0.5: warning logged; metadata preferred\n"
       f"  {C.RED}✗{C.RESET} seg FPS > cls FPS: rejected (breaks mask interpolation)\n"
       f"  {C.DIM}  Slider coupling: seg and cls FPS spinners keep each other in check\n"
       f"  {C.DIM}  No hard duration limit — memory stays bounded by design.{C.RESET}\n")

@@ -6,13 +6,13 @@ source files. Used to stress-test edge cases without needing an Android device.
 ## Running
 
 ```bash
-python3 test_harness.py   # 90 unit tests covering all critical logic
-python3 device_lab.py     # 12 device/video scenario simulations with log output
+python3 test_harness.py   # 115 unit tests covering all critical logic
+python3 device_lab.py     # 14 device/video scenario simulations with log output
 ```
 
 ## What's tested
 
-### test_harness.py — 90 unit tests
+### test_harness.py — 115 unit tests
 
 | Area | Tests | Coverage |
 |---|---|---|
@@ -24,7 +24,7 @@ python3 device_lab.py     # 12 device/video scenario simulations with log output
 | **YUV fallback** | 9 | NV12, NV21, I420, non-adjacent planes, mixed strides, device-specific profiles |
 | **SegMaskWindow** | 8 | Sequential puts, ring buffer eviction, out-of-order detection, clear |
 | **EllipseParams** | 5 | Normalization round-trip, canonicalization, offset handling |
-| **FPS cross-check** | 7 | Match, tolerance boundary (0.5), mismatch rejection |
+| **FPS cross-check** | 9 | Match, tolerance boundary (0.5), advisory mismatch, metadata/track/30fps fallback chain |
 | **Frame sampling** | 4 | Full pipeline dry-run at 24/30/60fps, memory estimation |
 | **CSV round-trip** | 7 | Write/parse, null fields, scientific notation, error detection |
 | **Extreme aspect ratios** | 4 | 21:9 ultrawide, 20:9 portrait, 7:1 extreme, square |
@@ -38,7 +38,7 @@ exactly what the app would log:
 |---|---|---|---|
 | 1 | Pixel 8 (Qualcomm NV12) | 1080p 30s | SUCCESS — fast path |
 | 2 | Samsung S21 (Exynos I420) | 1080p 30s | SUCCESS — I420 fallback logged |
-| 3 | Samsung A52 (no FPS meta) | 1080p 30s | FAILED — FpsUnavailable |
+| 3 | Samsung A52 (no FPS meta) | 1080p 30s | SUCCESS — track FPS fallback logged |
 | 4 | Redmi Note 10 (MediaTek NV21) | 720p 2min | SUCCESS — NV21 fast path |
 | 5 | Old Samsung J5 (29.97 vs 30) | 1080p 30s | SUCCESS — within 0.5 tolerance |
 | 6 | Pixel 8 | 4K 1min | SUCCESS — geometry scales correctly |
@@ -53,8 +53,8 @@ exactly what the app would log:
 
 ## Design philosophy verified
 
-- **No silent failures**: missing FPS metadata, VFR, and FPS mismatch all fail
-  with clear errors
+- **No silent fallbacks**: FPS selection cascades from metadata to track to 30fps,
+  with every fallback logged; VFR and invalid seg/cls FPS combinations fail clearly
 - **No hard duration limit**: long videos get a soft warning with resource
   estimates, but processing continues. Memory stays bounded by design
   (pending queue depends on fps ratio, not video length)

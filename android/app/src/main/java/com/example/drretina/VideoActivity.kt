@@ -63,6 +63,8 @@ class VideoActivity : AppCompatActivity() {
     @Volatile
     private var destroyed = false
 
+    private var modelsReady = false
+
     @Volatile
     private var annotationDir: File? = null
 
@@ -100,6 +102,12 @@ class VideoActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val launchVideoUri = if (savedInstanceState == null) {
+            intent.getStringExtra(EXTRA_VIDEO_URI)?.let(Uri::parse)
+        } else {
+            null
+        }
+        intent.removeExtra(EXTRA_VIDEO_URI)
         setContentView(R.layout.activity_video)
         setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
 
@@ -200,6 +208,7 @@ class VideoActivity : AppCompatActivity() {
         try {
             pipeline = Pipeline(this)
             pipeline.loadModels(MODEL_INPUT)
+            modelsReady = true
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
         } catch (e: VideoError) {
@@ -211,6 +220,9 @@ class VideoActivity : AppCompatActivity() {
             txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
                 "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
             AppLog.error("startup failed", e)
+        }
+        if (launchVideoUri != null && modelsReady) {
+            processVideo(launchVideoUri)
         }
     }
 
@@ -1204,7 +1216,8 @@ class VideoActivity : AppCompatActivity() {
         return maxPending
     }
 
-    private companion object {
+    companion object {
+        const val EXTRA_VIDEO_URI = "com.example.drretina.extra.VIDEO_URI"
         const val MODEL_INPUT = 128
         const val PLAYBACK_SIZE = 512
         const val DEFAULT_SEG_FPS_INDEX = 3

@@ -25,7 +25,7 @@ the exported `.ptl` comes from a newer torch — `.onnx` has no such version cou
 ## Step 0 — export the models on the server (repo root, `job_new` env)
 
 ```bash
-git checkout vibe/monai-5400d8 && git pull
+git checkout vibe/android-robustness-616817 && git pull
 pip install onnx onnxruntime   # once
 python -u -m preproc_experiments.export_mobile --stage seg --backend onnx \
   --checkpoint preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.pth --fold 0 --parity 8
@@ -43,7 +43,7 @@ Terminal on your PC (not the server):
 
 ```bash
 git clone https://github.com/J-vandeLocht/DR2026.git   # skip if you already have a clone
-cd DR2026 && git checkout vibe/monai-5400d8 && git pull
+cd DR2026 && git checkout vibe/android-robustness-616817 && git pull
 
 # fetch the two models from the server into the project's assets (gitignored):
 mkdir -p android/app/src/main/assets
@@ -54,7 +54,7 @@ scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp
 Windows PowerShell equivalent:
 
 ```powershell
-cd $HOME\DR2026; git checkout vibe/monai-5400d8; git pull
+cd $HOME\DR2026; git checkout vibe/android-robustness-616817; git pull
 New-Item -ItemType Directory -Force android\app\src\main\assets
 scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/seg/models/unetpp_b0_128/seg_fold_0.onnx android\app\src\main\assets\
 scp s6jovand@login-01:~/job/DR2026/preproc_experiments/results/cls/models/unetpp_b0_128/cls_b0_128/raw/cls_fold_0.onnx android\app\src\main\assets\
@@ -95,7 +95,8 @@ directory from a freshly pulled clone (see Step 1).
    First run installs the app (~50 MB, the two models) and launches it.
 3. No phone? Emulator: right sidebar → **Device Manager** → **Create Device** → Pixel 7 +
    API 34 image → download → ▶.
-4. The app opens on a **menu with two pages**: **Single frame** and **Single video**.
+4. The app opens on a **menu with three pages**: **Single frame**, **Single video**, and
+   **Capture video**.
    - *Single frame*: tap **"Pick fundus photo"** → choose an image. To get a real test
      frame onto the phone: `adb push frame.png /sdcard/Pictures/` (scp one from the
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,
@@ -113,6 +114,16 @@ directory from a freshly pulled clone (see Step 1).
      show the padded square original + ellipse overlay, square lens crops, and informative lens
      crops. **Replay** reads the predictions and decodes the video again. The selected seg/cls
      fps applies to the entire video; there is no duration-based frame cap.
+   - *Capture video*: opens the phone's normal camera app through Android's
+     `ActivityResultContracts.CaptureVideo` contract. The camera writes an MP4 into app-private
+     storage through `FileProvider`; after a successful, non-empty recording, `VideoActivity`
+     opens and automatically runs the same analysis as **Single video**. Cancellation, failure,
+     and empty recordings delete the partial file and do not start analysis. Successful MP4s are
+     retained in `Android/data/com.example.drretina/files/Movies/` (or internal `files/captures/`
+     when external storage is unavailable), retrievable with `adb pull` or Device File Explorer.
+     **Replay** works from the resulting CSV exactly as for a picked video. There is no live
+     inference, frame queue, custom camera preview, or additional MP4 exporter, and no CAMERA
+     permission is requested because recording is delegated to the external camera app.
 
 ### Predictions and playback reuse
 
@@ -146,8 +157,8 @@ bitmap before updating the views, so an `ImageView` never draws a bitmap being m
 After a result exists, seg/cls fps are locked. Changing the threshold reads the same CSV and starts
 another source-video playback pass, with **no seg or cls rerun**. Picking another video replaces
 the predictions. The cache lasts for the current activity and is deleted when a new video is
-processed or the activity is destroyed; the app does not export an MP4 or persist predictions
-across app restarts.
+processed or the activity is destroyed; the app does not export an annotated MP4 or persist
+predictions across app restarts. Captured input MP4s are retained as described above.
 
 There is no long-video sample cap. Analysis work, pending-frame memory, CSV size, and playback work
 grow with duration and the selected fps, but there is no linear JPEG-frame cache. Only the
@@ -230,17 +241,17 @@ These optimizations introduce no quantization, model replacement, or input-resol
   model inference. NNAPI or Qualcomm QNN are possible future experiments, but need separate
   accuracy and latency comparisons on the target phone.
 - Prototype uses the fold-0 checkpoints; a release model should be retrained on all data.
-- Camera capture instead of gallery pick needs CAMERA permission + FileProvider —
-  deliberately left out of this minimal version.
+- Camera capture is delegated to the phone's normal camera app and saved through `FileProvider`;
+  live inference during recording is deliberately not part of this version.
 - The DR grading itself (DINOv3 + transformer) stays server-side; this app only does the
   pre-processing stage (crop + frame selection).
 
-## Robustness & fail-fast policy (v2)
+## Robustness & explicit fallback policy (v2)
 
-This version introduces a **fail-fast, no-silent-fallback** policy. When something goes wrong,
-the app stops and shows a clear error instead of producing potentially incorrect results.
-Supported fallbacks (e.g. I420 planar YUV for older devices) are explicitly logged with
-`[FALLBACK]` tags — they are never silent.
+Unrecoverable errors stop with a clear typed error instead of producing potentially incorrect
+results. Safe compatibility paths — including I420 planar YUV, FPS source selection, and
+metadata defaults — are explicitly logged with `[FALLBACK]` tags and may continue processing.
+Fallbacks are never silent.
 
 ### YUV format support (older phones)
 
@@ -271,8 +282,8 @@ to help diagnose device-specific issues.
 
 | Area | Before | After |
 |---|---|---|
-| **FPS detection** | Fell back to 30fps if metadata unavailable | Fails with `FpsUnavailable` — no guessing |
-| **FPS cross-check** | None | Metadata FPS and track FPS must agree within 0.5 |
+| **FPS detection** | Silent 30fps fallback if metadata unavailable | Metadata → track → 30fps cascade; every fallback is logged |
+| **FPS cross-check** | None | Advisory metadata/track comparison; mismatches are logged and metadata remains preferred |
 | **FPS constraint** | None | seg FPS <= cls FPS enforced by slider coupling + validation |
 | **YUV conversion** | NV12/NV21 + I420 (silent) | NV12/NV21 (logged as OPTIMIZATION) + I420 (logged as FALLBACK) |
 | **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
@@ -297,7 +308,6 @@ All failures are reported as `VideoError` subtypes with user-facing messages:
 - `NoVideoTrack` / `UnsupportedMimeType` — not a valid/supported video
 - `UnsupportedYuvFormat` / `UnsupportedYuvLayout` — decoder output format not supported
 - `InvalidFrameDimensions` / `InvalidCropRect` — malformed video geometry
-- `FpsUnavailable` — frame rate cannot be determined reliably
 - `VariableFrameRate` — VFR detected, re-encode to CFR
 - `UnsupportedRotation` — rotation not a multiple of 90°
 - `SegFpsExceedsClsFps` — seg FPS > cls FPS (breaks mask interpolation);
@@ -315,4 +325,5 @@ For videos that processed successfully with the previous version, the analysis r
 (predictions.csv values) are **identical**. The computation path — frame sampling, model
 inference, post-processing, normalization — is unchanged. Differences only appear when the
 old code would have silently produced wrong results (e.g., wrong FPS fallback, I420 color
-corruption); those cases now fail loudly instead.
+corruption); those cases now use an explicit logged fallback or fail with a typed error,
+depending on whether processing can continue safely.

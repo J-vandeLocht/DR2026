@@ -1,8 +1,8 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- No CAMERA permission needed: media is picked from the gallery
-         (ActivityResultContracts.GetContent). -->
+    <!-- Gallery pickup and the external camera app need no CAMERA permission.
+         FileProvider exposes only the app-private capture file to the camera app. -->
 
     <application
         android:allowBackup="true"
@@ -29,6 +29,16 @@
             android:name=".VideoActivity"
             android:exported="false"
             android:screenOrientation="portrait" />
+
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.fileprovider"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>
