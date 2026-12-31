@@ -52,15 +52,18 @@ class FrameActivity : AppCompatActivity() {
 
         try {
             pipeline = Pipeline(this)
-            pipeline.loadModels()
-            pipeline.forceInputSize(128) // models are size-agnostic; always run at 128x128
+            pipeline.loadModels(MODEL_INPUT)
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
+        } catch (e: VideoError) {
+            txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+            txtResult.text = "Startup error: ${e.message}"
+            AppLog.error("startup failed", e)
         } catch (e: Exception) {
-            // don't crash: show the cause on screen (models missing from assets? OpenCV native fail?)
             txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
             txtResult.text = "Startup error: ${e.javaClass.simpleName}: ${e.message}\n" +
                 "assets present: ${assets.list("")?.joinToString() ?: "<none>"}"
+            AppLog.error("startup failed", e)
         }
     }
 
@@ -85,7 +88,9 @@ class FrameActivity : AppCompatActivity() {
             try {
                 val bitmap = timed("decode image", timings) {
                     BitmapFactory.decodeStream(contentResolver.openInputStream(uri))
-                        ?: throw IllegalStateException("could not decode image")
+                        ?: throw VideoError.AnalysisFailed(
+                            IllegalStateException("could not decode image from $uri")
+                        )
                 }
                 val frame = timed("bitmap->BGR Mat", timings) { pipeline.bitmapToBgr(bitmap) }
 
@@ -139,12 +144,19 @@ class FrameActivity : AppCompatActivity() {
                 }
                 AppLog.log("done in ${wallMs} ms, cls=$clsProb, timings=" +
                     timings.joinToString(", ") { "${it.first}=${it.second}ms" })
+            } catch (e: VideoError) {
+                AppLog.error("frame pipeline failed", e)
+                runOnUiThread {
+                    setBusy(false)
+                    txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
+                    txtResult.text = e.message ?: "Unknown error"
+                }
             } catch (e: Exception) {
                 AppLog.error("frame pipeline failed", e)
                 runOnUiThread {
                     setBusy(false)
                     txtResult.setTextColor(ContextCompat.getColor(this, R.color.bad))
-                    txtResult.text = "Error: ${e.message}"
+                    txtResult.text = "Error: ${e.javaClass.simpleName}: ${e.message}"
                 }
             }
         }.start()
@@ -153,5 +165,9 @@ class FrameActivity : AppCompatActivity() {
     private fun setBusy(busy: Boolean) {
         progress.visibility = if (busy) View.VISIBLE else View.GONE
         btnPick.isEnabled = !busy
+    }
+
+    private companion object {
+        const val MODEL_INPUT = 128
     }
 }

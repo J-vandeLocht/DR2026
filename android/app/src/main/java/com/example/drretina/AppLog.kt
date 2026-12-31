@@ -1,9 +1,7 @@
 package com.example.drretina
 
-import android.content.ContentValues
 import android.content.Context
 import android.os.Build
-import android.provider.MediaStore
 import java.io.File
 import java.io.OutputStream
 import java.text.SimpleDateFormat
@@ -11,12 +9,20 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Minimal file logger so runs can be shared without Logcat: one timestamped file per run
- * in the public Downloads folder,
- *   Download/DRRetina/<run>_<timestamp>.log
- * (visible in the Files app under Downloads and over USB; written via MediaStore on
- * API 29+, so no storage permission is needed). On older Android or if MediaStore
- * fails, falls back to the app-specific external dir (visible over USB pre-Android 11).
+ * Minimal file logger for debugging. Logs are written to the app-specific external
+ * files directory (Android/data/com.example.drretina/files/logs/), NOT to public
+ * storage. This is a medical app — run logs may contain sensitive patient data and
+ * must not be world-readable.
+ *
+ * Users can retrieve logs via: adb pull /sdcard/Android/data/com.example.drretina/files/logs/
+ * or through Android Studio's Device File Explorer.
+ *
+ * Log categories:
+ *   INFO        — general progress and state information
+ *   FALLBACK    — a fallback code path was used (not silent, explicitly logged)
+ *   OPTIMIZATION— an optimization was applied or a fast path was taken
+ *   ERROR       — something went wrong
+ *
  * All methods are safe to call before start() (they no-op) and from any thread.
  */
 object AppLog {
@@ -26,50 +32,44 @@ object AppLog {
     private val dateFmt = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US)
     private var lastFlushMs = 0L
 
-    /** Starts a new run log; returns the user-visible path of the file. */
+    /** Starts a new run log; returns the file path for display. */
     @Synchronized
     fun start(context: Context, runName: String): String {
         close()
         val stamp = dateFmt.format(Date())
         val name = "${runName}_$stamp.log"
-        if (Build.VERSION.SDK_INT >= 29) {
-            try {
-                val values = ContentValues().apply {
-                    put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                    put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
-                    put(MediaStore.MediaColumns.RELATIVE_PATH, "Download/DRRetina/")
-                }
-                val uri = context.contentResolver.insert(
-                    MediaStore.Downloads.getContentUri(MediaStore.VOLUME_EXTERNAL), values
-                )
-                if (uri != null) {
-                    out = context.contentResolver.openOutputStream(uri)
-                    displayPath = "Download/DRRetina/$name"
-                }
-            } catch (_: Throwable) {
-                out = null
-            }
-        }
-        if (out == null) {
-            val dir = File(context.getExternalFilesDir(null), "logs").apply { mkdirs() }
-            val f = File(dir, name)
-            f.createNewFile()
-            out = f.outputStream()
-            displayPath = f.absolutePath
-        }
-        write("=== $runName start ${Date()} ===")
-        write("device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+        val dir = File(context.getExternalFilesDir(null), "logs").apply { mkdirs() }
+        val f = File(dir, name)
+        f.createNewFile()
+        out = f.outputStream()
+        displayPath = f.absolutePath
+        writeRaw("=== $runName start ${Date()} ===")
+        writeRaw("device: ${Build.MANUFACTURER} ${Build.MODEL} (SDK ${Build.VERSION.SDK_INT})")
+        writeRaw("abi: ${Build.SUPPORTED_ABIS.joinToString()}")
+        writeRaw("hardware: ${Build.HARDWARE}")
         return displayPath
     }
 
     @Synchronized
     fun log(msg: String) {
-        write(msg)
+        write("INFO", msg)
+    }
+
+    /** Logs a fallback — a non-primary code path was taken. Always visible in logs. */
+    @Synchronized
+    fun fallback(msg: String) {
+        write("FALLBACK", msg)
+    }
+
+    /** Logs an optimization — a fast path was taken or an optimization is active. */
+    @Synchronized
+    fun optimization(msg: String) {
+        write("OPTIMIZATION", msg)
     }
 
     @Synchronized
     fun error(msg: String, t: Throwable? = null) {
-        write("ERROR $msg" + (t?.let { "\n${it.stackTraceToString()}" } ?: ""))
+        write("ERROR", msg + (t?.let { "\n${it.stackTraceToString()}" } ?: ""))
     }
 
     @Synchronized
@@ -86,7 +86,11 @@ object AppLog {
         lastFlushMs = 0L
     }
 
-    private fun write(line: String) {
+    private fun write(category: String, line: String) {
+        writeRaw("[$category] $line")
+    }
+
+    private fun writeRaw(line: String) {
         try {
             val o = out ?: return
             val now = System.currentTimeMillis()

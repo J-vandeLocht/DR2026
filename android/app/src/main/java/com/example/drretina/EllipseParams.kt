@@ -13,7 +13,11 @@ data class EllipseParams(
     }
 
     fun normalized(frameWidth: Int, frameHeight: Int): EllipseParams {
-        require(frameWidth > 0 && frameHeight > 0)
+        if (frameWidth <= 0 || frameHeight <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("frameWidth=$frameWidth frameHeight=$frameHeight must be > 0")
+            )
+        }
         return EllipseParams(
             centerX / frameWidth,
             centerY / frameHeight,
@@ -24,7 +28,11 @@ data class EllipseParams(
     }
 
     fun normalizedToPadded(padSide: Int, xOffset: Int, yOffset: Int): EllipseParams {
-        require(padSide > 0)
+        if (padSide <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("padSide=$padSide must be > 0")
+            )
+        }
         return EllipseParams(
             (centerX + xOffset) / padSide,
             (centerY + yOffset) / padSide,
@@ -35,7 +43,11 @@ data class EllipseParams(
     }
 
     fun toNative(padSide: Int, xOffset: Int, yOffset: Int): EllipseParams {
-        require(padSide > 0)
+        if (padSide <= 0) {
+            throw VideoError.AnalysisFailed(
+                IllegalArgumentException("padSide=$padSide must be > 0")
+            )
+        }
         return EllipseParams(
             centerX * padSide - xOffset,
             centerY * padSide - yOffset,

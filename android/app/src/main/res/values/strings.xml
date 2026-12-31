@@ -3,12 +3,16 @@
     <string name="menu_hint">What do you want to process?</string>
     <string name="mode_frame">Single frame</string>
     <string name="mode_video">Single video</string>
+    <string name="mode_capture">Capture video</string>
+    <string name="capture_not_saved">No video was saved. Nothing will be analyzed.</string>
+    <string name="capture_unavailable">No camera app is available on this device.</string>
+    <string name="capture_failed">The capture could not be started or read. Nothing will be analyzed.</string>
     <string name="pick_photo">Pick fundus photo</string>
     <string name="pick_video">Pick video (mp4, whole clip)</string>
     <string name="replay">Replay video</string>
     <string name="running">Running seg + cls on CPU…</string>
     <string name="ready">Models loaded. Pick a frame or a video.</string>
-    <string name="replay_hint">Done — press Replay to watch again, or pick another video.</string>
+    <string name="replay_hint">Done — press Replay to watch again, or pick/capture another video.</string>
     <string name="no_retina">No retina found (empty mask).</string>
     <string name="label_input">Input frame</string>
     <string name="label_mask">Seg mask overlay (largest CC + ellipse)</string>

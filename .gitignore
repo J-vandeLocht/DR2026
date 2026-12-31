@@ -1,4 +1,6 @@
-android/app/src/main/assets/
+# Android model assets — ignore .onnx files but keep the README
+android/app/src/main/assets/*.onnx
+android/app/src/main/assets/*_int8.onnx
 
 # Analysis and project directories
 binary_transformer_attention_analysis/
