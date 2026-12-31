@@ -289,7 +289,7 @@ to help diagnose device-specific issues.
 | **Model input size** | `forceInputSize(128)` silently overrode model | Validates model input matches 128×128; fails on mismatch |
 | **Model variant** | int8 preferred silently | int8 vs fp32 choice logged as OPTIMIZATION/INFO |
 | **Video length** | Unlimited | Soft warning at 2min/3600 frames with resource estimates; no hard block. Pending queue guard (64 frames) prevents OOM |
-| **VFR videos** | Not detected | Detected via PTS delta analysis; fails with `VariableFrameRate` |
+| **VFR videos** | Not detected | Sustained VFR fails; isolated encoder jitter is tolerated and logged |
 | **Error handling** | `require()` / `IllegalStateException` crashes | Typed `VideoError` sealed class with user-friendly messages |
 | **CSV parsing** | Basic `split(',')` with `require()` | Strict validation with line-number error reports |
 | **Log storage** | Public `Download/DRRetina/` (world-readable) | App-private `Android/data/.../files/logs/` |
@@ -308,7 +308,7 @@ All failures are reported as `VideoError` subtypes with user-facing messages:
 - `NoVideoTrack` / `UnsupportedMimeType` — not a valid/supported video
 - `UnsupportedYuvFormat` / `UnsupportedYuvLayout` — decoder output format not supported
 - `InvalidFrameDimensions` / `InvalidCropRect` — malformed video geometry
-- `VariableFrameRate` — VFR detected, re-encode to CFR
+- `VariableFrameRate` — sustained VFR detected after three timestamp outliers; re-encode to CFR
 - `UnsupportedRotation` — rotation not a multiple of 90°
 - `SegFpsExceedsClsFps` — seg FPS > cls FPS (breaks mask interpolation);
   sliders enforce seg FPS <= cls FPS automatically

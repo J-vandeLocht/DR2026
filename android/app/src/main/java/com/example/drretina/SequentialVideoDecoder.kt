@@ -53,16 +53,14 @@ class SequentialVideoDecoder(
         private const val TIMEOUT_US = 10_000L
 
         /**
-         * VFR detection tolerances, expressed as multipliers of the baseline
-         * PTS delta. A frame is flagged as variable frame rate if its delta
-         * falls below VFR_LOWER_TOLERANCE × baseline or above
-         * VFR_UPPER_TOLERANCE × baseline.
-         *
-         * These values accommodate minor timestamp jitter from hardware
-         * decoders while still catching genuine frame rate changes.
-         * 0.5 = delta less than half the baseline (frame came too fast)
-         * 1.5 = delta more than 1.5× the baseline (frame came too slow)
+         * VFR detection ignores two startup deltas, estimates the baseline from
+         * the median of the next five, and rejects only after three outliers.
+         * Outliers are deltas below 0.5× or above 1.5× the baseline. This tolerates
+         * isolated encoder timestamp jitter while detecting sustained rate changes.
          */
+        private const val VFR_STARTUP_FRAMES = 2L
+        private const val VFR_BASELINE_DELTAS = 5
+        private const val VFR_OUTLIER_LIMIT = 3
         private const val VFR_LOWER_TOLERANCE = 0.5
         private const val VFR_UPPER_TOLERANCE = 1.5
 
@@ -155,7 +153,10 @@ class SequentialVideoDecoder(
         var conversionNs = 0L
         var lastPtsUs = -1L
         var ptsDeltaUs = -1L
-        var vfrDetected = false
+        val baselineDeltas = mutableListOf<Long>()
+        var vfrOutliers = 0
+        var vfrFrameIndex = -1L
+        var vfrDeltaUs = -1L
         loggedYuvPath = false
 
         try {
@@ -225,18 +226,22 @@ class SequentialVideoDecoder(
                         pendingPtsUs = info.presentationTimeUs
                         pendingIndex = index
 
-                        // VFR detection: track PTS deltas across decoded frames.
-                        // A frame is flagged as VFR if its PTS delta deviates from
-                        // the established baseline by more than the tolerance range.
-                        if (lastPtsUs >= 0) {
+                        if (lastPtsUs >= 0 && index > VFR_STARTUP_FRAMES) {
                             val delta = pendingPtsUs - lastPtsUs
-                            if (ptsDeltaUs < 0) {
-                                ptsDeltaUs = delta
-                            } else if (delta > 0 &&
-                                (delta < ptsDeltaUs * VFR_LOWER_TOLERANCE ||
-                                 delta > ptsDeltaUs * VFR_UPPER_TOLERANCE)
-                            ) {
-                                vfrDetected = true
+                            if (delta > 0) {
+                                if (ptsDeltaUs < 0) {
+                                    baselineDeltas.add(delta)
+                                    if (baselineDeltas.size == VFR_BASELINE_DELTAS) {
+                                        ptsDeltaUs = baselineDeltas.sorted()[VFR_BASELINE_DELTAS / 2]
+                                    }
+                                } else if (
+                                    delta < ptsDeltaUs * VFR_LOWER_TOLERANCE ||
+                                    delta > ptsDeltaUs * VFR_UPPER_TOLERANCE
+                                ) {
+                                    vfrOutliers++
+                                    vfrFrameIndex = index
+                                    vfrDeltaUs = delta
+                                }
                             }
                         }
                         lastPtsUs = pendingPtsUs
@@ -279,8 +284,15 @@ class SequentialVideoDecoder(
                 }
             }
 
-            if (vfrDetected) {
-                throw VideoError.VariableFrameRate()
+            if (vfrOutliers > 0) {
+                val message =
+                    "VFR check: $vfrOutliers timestamp outlier(s); " +
+                        "last frame=$vfrFrameIndex delta=${vfrDeltaUs}us baseline=${ptsDeltaUs}us"
+                if (vfrOutliers >= VFR_OUTLIER_LIMIT) {
+                    AppLog.error(message)
+                    throw VideoError.VariableFrameRate()
+                }
+                AppLog.fallback("$message; tolerated as isolated encoder jitter")
             }
 
             return DecodeResult(

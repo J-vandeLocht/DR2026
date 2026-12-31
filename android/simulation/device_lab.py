@@ -70,6 +70,7 @@ VIDEOS = {
     "Long video (10min)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 600, "rotation": 0},
     "High fps 60fps 4min": {"w": 1920, "h": 1080, "fps": 60.0, "dur_s": 240, "rotation": 0},
     "VFR iPhone video": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 30, "rotation": 0, "vfr": True},
+    "Camera startup jitter": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 6, "rotation": 90, "vfr": "startup"},
     "Max fps ratio (seg=1, cls=30)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 0, "seg_fps": 1, "cls_fps": 30},
     "Invalid fps (seg=30, cls=5)": {"w": 1920, "h": 1080, "fps": 30.0, "dur_s": 60, "rotation": 0, "seg_fps": 30, "cls_fps": 5},
 }
@@ -152,10 +153,12 @@ def simulate(device_name, video_name):
         log("INFO", f"duration: {vid['dur_s']}s, ~{nTotal} frames")
 
     # ─── VFR check ───
-    if vid.get("vfr"):
-        log("ERROR", "VariableFrameRate: PTS deltas vary beyond tolerance")
+    if vid.get("vfr") is True:
+        log("ERROR", "VariableFrameRate: sustained PTS deltas vary beyond tolerance")
         result(False, "FAILED — VFR detected, re-encode to CFR")
         return
+    if vid.get("vfr") == "startup":
+        log("FALLBACK", "VFR check: isolated startup timestamp jitter tolerated")
 
     # ─── YUV path ───
     yuv = dev["yuv"]
@@ -243,6 +246,9 @@ simulate("Pixel 8 (modern Qualcomm)", "Max fps ratio (seg=1, cls=30)")
 # Scenario 14: Invalid fps (seg=30 > cls=5) → should FAIL with SegFpsExceedsClsFps
 simulate("Pixel 8 (modern Qualcomm)", "Invalid fps (seg=30, cls=5)")
 
+# Scenario 15: Camera startup jitter → tolerated and logged, processing continues
+simulate("Pixel 8 (modern Qualcomm)", "Camera startup jitter")
+
 print(f"\n{C.BOLD}{'=' * 72}{C.RESET}")
 print(f"{C.BOLD}  Summary{C.RESET}")
 print(f"{C.BOLD}{'=' * 72}{C.RESET}")
@@ -251,7 +257,8 @@ print(f""
       f"  {C.YELLOW}⚠{C.RESET}  Older phones (I420): fallback path, slightly slower but correct\n"
       f"  {C.YELLOW}⚠{C.RESET}  Long videos (>2min): soft warning shown, processing continues\n"
       f"  {C.YELLOW}⚠{C.RESET}  Missing FPS metadata: track/30fps fallback is logged\n"
-      f"  {C.RED}✗{C.RESET} VFR videos: detected and rejected\n"
+      f"  {C.RED}✗{C.RESET} Sustained VFR: detected and rejected\n"
+      f"  {C.YELLOW}⚠{C.RESET}  Isolated camera timestamp jitter: tolerated and logged\n"
       f"  {C.YELLOW}⚠{C.RESET}  FPS mismatch > 0.5: warning logged; metadata preferred\n"
       f"  {C.RED}✗{C.RESET} seg FPS > cls FPS: rejected (breaks mask interpolation)\n"
       f"  {C.DIM}  Slider coupling: seg and cls FPS spinners keep each other in check\n"

@@ -203,20 +203,27 @@ class VariableFrameRate(VideoError):
 
 def detectVFR(ptsList: List[int]) -> bool:
     """Mirror of VFR detection logic in SequentialVideoDecoder.decode"""
+    startupFrames = 2
+    baselineDeltaCount = 5
+    outlierLimit = 3
     lastPtsUs = -1
     ptsDeltaUs = -1
-    vfrDetected = False
+    baselineDeltas = []
+    outliers = 0
 
-    for ptsUs in ptsList:
-        if lastPtsUs >= 0:
+    for index, ptsUs in enumerate(ptsList):
+        if lastPtsUs >= 0 and index > startupFrames:
             delta = ptsUs - lastPtsUs
-            if ptsDeltaUs < 0:
-                ptsDeltaUs = delta
-            elif delta > 0 and (delta < ptsDeltaUs * 0.5 or delta > ptsDeltaUs * 1.5):
-                vfrDetected = True
+            if delta > 0:
+                if ptsDeltaUs < 0:
+                    baselineDeltas.append(delta)
+                    if len(baselineDeltas) == baselineDeltaCount:
+                        ptsDeltaUs = sorted(baselineDeltas)[baselineDeltaCount // 2]
+                elif delta < ptsDeltaUs * 0.5 or delta > ptsDeltaUs * 1.5:
+                    outliers += 1
         lastPtsUs = ptsUs
 
-    return vfrDetected
+    return outliers >= outlierLimit
 
 # ============================================================================
 # Mirror of YUV fallback decision from SequentialVideoDecoder.kt
@@ -744,20 +751,46 @@ def _():
     pts = [i * 16667 for i in range(100)]
     assertTrue(not detectVFR(pts))
 
-@test("VFR: one frame at 2x delta -> detected")
+@test("VFR: isolated 2x delta -> tolerated as encoder jitter")
 def _():
     pts = [i * 33333 for i in range(50)]
-    pts[25] = pts[24] + 66666  # double delta
+    pts[25] = pts[24] + 66666
     for i in range(26, 50):
         pts[i] = pts[i-1] + 33333
+    assertTrue(not detectVFR(pts))
+
+@test("VFR: isolated 0.4x delta -> tolerated as encoder jitter")
+def _():
+    pts = [i * 33333 for i in range(50)]
+    pts[25] = pts[24] + 13333
+    for i in range(26, 50):
+        pts[i] = pts[i-1] + 33333
+    assertTrue(not detectVFR(pts))
+
+@test("VFR: sustained 2x delta -> detected")
+def _():
+    pts = [i * 33333 for i in range(25)]
+    for i in range(25, 50):
+        pts.append(pts[-1] + 66666)
     assertTrue(detectVFR(pts))
 
-@test("VFR: one frame at 0.4x delta -> detected")
+@test("VFR: camera startup deltas followed by CFR -> not detected")
 def _():
-    pts = [i * 33333 for i in range(50)]
-    pts[25] = pts[24] + 13333  # less than half delta
-    for i in range(26, 50):
-        pts[i] = pts[i-1] + 33333
+    for startupDeltas in ([83333], [33333, 83333]):
+        pts = [0]
+        for delta in startupDeltas:
+            pts.append(pts[-1] + delta)
+        for i in range(len(pts), 176):
+            pts.append(pts[-1] + (33322 if i % 2 == 0 else 33331))
+        assertTrue(not detectVFR(pts))
+
+@test("VFR: three isolated outliers -> detected")
+def _():
+    pts = [i * 33333 for i in range(60)]
+    for index in (20, 30, 40):
+        pts[index] = pts[index - 1] + 66666
+        for i in range(index + 1, 60):
+            pts[i] = pts[i - 1] + 33333
     assertTrue(detectVFR(pts))
 
 @test("VFR: gradual drift within tolerance -> not detected")
@@ -777,7 +810,7 @@ def _():
 def _():
     assertTrue(not detectVFR([0]))
 
-@test("two frames -> not VFR (first delta establishes baseline)")
+@test("two frames -> not VFR (insufficient deltas for a baseline)")
 def _():
     assertTrue(not detectVFR([0, 33333]))
 
