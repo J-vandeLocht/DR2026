@@ -1,0 +1,58 @@
+{
+  "data": {
+    "train_samples": 1024,
+    "val_samples": 512,
+    "test_samples": 512,
+    "img_size": 256,
+    "positive_rate": 0.23,
+    "difficulty": "medium",
+    "geometric_augmentation": true,
+    "ellipse_train_samples": 128,
+    "seed": 42
+  },
+  "baseline": {
+    "name": "disjoint_tuned_unet_b0_plus_cls_b0",
+    "seg_backbone": "efficientnet-b0",
+    "cls_backbone": "efficientnet-b0",
+    "img_size": 128,
+    "eval_size": 256,
+    "pretrained": true,
+    "seg_epochs": 25,
+    "cls_epochs": 30,
+    "batch_size": 16,
+    "seg_lr": 0.0005,
+    "cls_lr": 0.0005,
+    "cls_backbone_lr": 0.0001,
+    "weight_decay": 0.0001,
+    "seg_bce_weight": 0.0,
+    "cross_fit": false,
+    "patience": 8
+  },
+  "direct": [
+    {
+      "name": "staged_early_roi_adapter",
+      "backbone": "efficientnet-b0",
+      "img_size": 256,
+      "eval_size": 256,
+      "head": "moments_roi_early",
+      "spatial_level": 3,
+      "pretrained": true,
+      "epochs": 30,
+      "staged_epochs": 40,
+      "staged_order": "ellipse_first",
+      "batch_size": 16,
+      "lr": 0.0005,
+      "backbone_lr": 0.0,
+      "classifier_backbone_lr": 0.0001,
+      "classifier_geometric_augmentation": false,
+      "weight_decay": 0.0001,
+      "iou_temperature": 0.02,
+      "iou_size": 64,
+      "patience": 8,
+      "selection": "min",
+      "detach_ellipse": true
+    }
+  ],
+  "seed": 42,
+  "evaluate_test": false
+}

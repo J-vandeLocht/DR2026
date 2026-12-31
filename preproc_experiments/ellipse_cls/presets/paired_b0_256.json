@@ -1,0 +1,45 @@
+{
+  "data": {
+    "train_samples": 512,
+    "val_samples": 128,
+    "test_samples": 256,
+    "img_size": 256,
+    "positive_rate": 0.23,
+    "difficulty": "easy",
+    "geometric_augmentation": false,
+    "ellipse_train_samples": 0,
+    "seed": 42
+  },
+  "baseline": {
+    "name": "paired_unet_b0_128_plus_cls_b0_128",
+    "img_size": 128,
+    "eval_size": 256,
+    "pretrained": true,
+    "seg_epochs": 15,
+    "cls_epochs": 12,
+    "batch_size": 16,
+    "patience": 5,
+    "cross_fit": false
+  },
+  "direct": [
+    {
+      "name": "paired_b0_256_single",
+      "backbone": "efficientnet-b0",
+      "img_size": 256,
+      "eval_size": 256,
+      "head": "single",
+      "pretrained": true,
+      "epochs": 25,
+      "batch_size": 8,
+      "lr": 0.0005,
+      "patience": 6,
+      "iou_temperature": 0.02,
+      "iou_size": 64,
+      "ellipse_weight": 1.0,
+      "cls_weight": 1.0,
+      "iou_weight": 1.0
+    }
+  ],
+  "seed": 42,
+  "evaluate_test": true
+}

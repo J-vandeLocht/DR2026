@@ -9,8 +9,12 @@ validates on `fold==i & split=="val"`), same albumentations transforms
 Dice/BCE losses, one run per fold with seed 42 -- so the results are directly
 comparable to the old defaults.
 
-**Only two scripts are callable** (everything else in this package just assists
-them):
+The five-output EfficientNet ellipse/classification experiment is documented
+separately in [`ellipse_cls/README.md`](ellipse_cls/README.md); it does not change
+the original grids below.
+
+**The two original grid scripts are callable** (everything else in this package
+just assists them):
 
 ```bash
 # 1. seg grid search: UNet++ vs UNet, each with EfficientNet B4@768 (the old

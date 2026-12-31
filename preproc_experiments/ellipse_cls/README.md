@@ -1,0 +1,186 @@
+# Five-output EfficientNet for ellipse localization and frame classification
+
+This standalone experiment tests whether the existing two-stage preprocessing pipeline can be replaced by one EfficientNet with five outputs:
+
+1. normalized center x (`cx`);
+2. normalized center y (`cy`);
+3. normalized radius x (`rx`);
+4. normalized radius y (`ry`);
+5. an informative-frame classification logit.
+
+`sigmoid(output[4])` is a classification score, but it is not guaranteed to be a calibrated probability. The four geometric values are decoded with a sigmoid for the center and an exponential for the radii. Ellipses are axis-aligned because the existing annotations contain only `center_x`, `center_y`, `radius_x`, and `radius_y`; arbitrary rotation requires a fifth geometric output for angle.
+
+The normal inference API is exactly `model(images) -> [batch, 5]`. The selected moment/ROI head still computes an internal dense mask at 64x64 and converts it to ellipse parameters with differentiable spatial moments. Thus it is a five-output model, but not a pure four-parameter regressor. The `single` head is the pure pooled-regression ablation.
+
+## Why disjoint supervision matters
+
+The available real annotation CSVs do not provide paired supervision for this experiment:
+
+- `cropping/annotations_cropping_2025.csv`: 415 rows;
+- `informative_frames/annotations_informative_2025.csv`: 2,905 rows, approximately 23% positive;
+- exact filename intersection: zero rows.
+
+The realistic synthetic benchmark therefore splits the training frames into 128 ellipse-only and 896 classification-only examples, preserving the approximate 1:7 annotation ratio. Joint training masks the unavailable task loss. The selected recipe goes further and optimizes the two stages separately, which avoids trying to balance gradients from incompatible annotation sets.
+
+Real images were not available in the sandbox. All results below are synthetic and must not be presented as real-data parity.
+
+## Selected architecture
+
+The selected `moments_roi_early` model uses EfficientNet-B0 at 256x256:
+
+1. Run early EfficientNet feature blocks through `spatial_level=3`.
+2. Predict a 64x64 soft mask with a small convolutional head.
+3. Convert mask moments to `(cx, cy, rx, ry)` and encode them as logit-center/log-radius values.
+4. For classification only, apply a zero-initialized residual adapter to the early features. This adapter is not in the geometry path.
+5. Align a square ROI around the predicted ellipse, with the same 5% margin as the existing crop pipeline, and suppress features outside a soft elliptical mask.
+6. Run the remaining EfficientNet blocks on the 16x16 ROI, apply the ROI head and dropout, and produce one classification logit.
+
+The two-stage reference remains UNet-B0 at 128x128, connected-component/ellipse fitting, and EfficientNet-B0 classification at 128x128 on the fitted crop. Both are evaluated at 256x256 for geometric metrics.
+
+## Losses and task balancing
+
+For encoded parameters `z`, the parameter loss is Smooth L1 with `beta=0.1`. Predicted and target ellipses are rendered by the same differentiable rasterizer. If `P` is the predicted soft mask and `T` the target soft mask, the fuzzy IoU is
+
+```text
+intersection = sum(min(P, T))
+union        = sum(max(P, T))
+soft_iou     = mean((intersection + 1e-4) / (union + 1e-4))
+L_ellipse    = SmoothL1(z_prediction, z_target) + iou_weight * (1 - soft_iou)
+L_cls        = BCEWithLogits(class_logit, label)
+```
+
+Using the same renderer for prediction and target is important: identical parameters produce exactly unit soft IoU. An earlier low-resolution sigmoid-rasterizer loss did not have this property and biased training.
+
+For ordinary joint training, the fixed objective is
+
+```text
+L = ellipse_weight * L_ellipse + cls_weight * L_cls
+```
+
+with unavailable tasks masked to zero. Optional uncertainty weighting optimizes `precision * loss + 0.5 * log_variance` per task. In these disjoint-label experiments, uncertainty weighting and simple coefficient/task-sampling grids did not solve classification/localization interference.
+
+The selected staged recipe avoids a joint coefficient altogether:
+
+- **Geometry stage:** at most 40 epochs of `L_ellipse`; model selection uses validation ellipse IoU.
+- **Classifier stage:** at most 30 epochs of `L_cls`; model selection uses validation PR-AUC with patience 8.
+- Early backbone blocks through level 3 and the mask head are frozen, including BatchNorm statistics. The classification adapter, later EfficientNet blocks, and ROI classifier remain trainable.
+- The later backbone uses learning rate `1e-4`; classification heads use `5e-4`.
+- Geometry-only batches stop after level 3, so unused classifier blocks do not even update BatchNorm statistics.
+- Geometry augmentation uses target-aware flips, scale, and translation. Classifier fine-tuning disables affine geometry augmentation and retains flips/gain/bias augmentation, matching the crop-classifier protocol more closely.
+
+Because the classifier cannot change the early features used by the mask head, validation ellipse IoU remains constant throughout classifier fine-tuning. Regression tests check this invariance and the classifier-first variant's analogous PR-AUC invariance.
+
+## Synthetic data
+
+`synthetic.py` generates fundus-like ellipses, vessel-like structures, blur/contrast variation, and sharp distractors outside the fundus. Outside distractors are label-independent, preventing a full-frame classifier from solving the task using background sharpness alone.
+
+The realistic `medium` setting samples focus from Beta(8, 3) for positives and Beta(3, 8) for negatives. The final protocol uses 1,024 training, 512 validation, and 512 test frames at 256x256, with a 23% positive rate. Data generation is deterministic for a given seed. Development used seed 42; confirmation uses fresh seeds with test data generated at `seed + 2`.
+
+## Results
+
+The working parity criterion for this investigation was an absolute direct-minus-baseline difference of at most 0.01 for both macro fitted-ellipse IoU and PR-AUC. It is an experiment criterion, not a user-specified or clinical threshold.
+
+### Scaled development run
+
+The 1,024-frame development run used seed 42 and 256 validation frames. Test evaluation was disabled.
+
+| Direct IoU | Two-stage IoU | Delta | Direct PR-AUC | Two-stage PR-AUC | Delta |
+|---:|---:|---:|---:|---:|---:|
+| 0.982819 | 0.983299 | -0.000480 | 0.970676 | 0.973621 | -0.002945 |
+
+### Fresh seed-300 confirmation
+
+Both models were retrained with the final preset and 512 validation frames. The 512-frame test split was evaluated only after training and model selection.
+
+| Split | Direct IoU | Two-stage IoU | Delta | Direct PR-AUC | Two-stage PR-AUC | Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| Validation | 0.983630 | 0.984538 | -0.000908 | 0.941714 | 0.943783 | -0.002068 |
+| Untouched test | 0.984155 | 0.985109 | -0.000953 | 0.947651 | 0.947391 | +0.000260 |
+
+On that test split, direct F1/accuracy were 0.898678/0.955078 versus 0.863436/0.939453 for the baseline. The direct model has 4,132,702 parameters versus 10,260,298. In the sequential five-thread CPU run, measured latency was 27.59 ms/frame versus 36.92 ms/frame. Latency varies between runs; `environment.json` and the raw results should accompany any comparison.
+
+### Fresh seed-400 replication
+
+The exact published preset was rerun with seed 400 and a new 512-frame test split.
+
+| Split | Direct IoU | Two-stage IoU | Delta | Direct PR-AUC | Two-stage PR-AUC | Delta |
+|---|---:|---:|---:|---:|---:|---:|
+| Validation | 0.983298 | 0.988233 | -0.004935 | 0.960783 | 0.955645 | +0.005138 |
+| Untouched test | 0.983559 | 0.988436 | -0.004877 | 0.959350 | 0.963943 | -0.004593 |
+
+Test F1 was 0.881057 versus 0.884120 and accuracy was 0.947266 for both. Measured CPU latency was 18.32 ms/frame versus 31.55 ms/frame. Across seeds 300 and 400, every primary untouched-test delta is within 0.005.
+
+### Development observations
+
+- On easier, fully paired synthetic data, a pure five-output B0 single head reached 0.981582 validation IoU versus 0.982831 for the two-stage model, with PR-AUC 1.0 for both.
+- On disjoint data, joint moment training reached 0.976292 IoU but only 0.908465 PR-AUC, versus 0.978720 and 0.929306 for the tuned baseline. This motivated staged optimization rather than another loss-coefficient grid.
+- The first 512-frame staged recipe passed seed 100 but failed seed 200 test PR-AUC (0.899759 versus 0.914706). It was not retained as final evidence. Doubling both disjoint training subsets closed the development gap and motivated the final 1,024/512/512 protocol with fresh confirmation seeds.
+
+## Reproduction
+
+Run from the repository root. The experiment used Python 3.12.16, torch 2.16.0+cpu, and torchvision 0.29.2+cpu.
+
+```bash
+python -m venv tmp/venv
+tmp/venv/bin/pip install torch==2.16.0 torchvision==0.29.2 \
+  --index-url https://download.pytorch.org/whl/cpu
+tmp/venv/bin/pip install -r preproc_experiments/ellipse_cls/requirements.txt
+```
+
+Run the development configuration without test evaluation:
+
+```bash
+TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf \
+tmp/venv/bin/python -u -m preproc_experiments.ellipse_cls.run \
+  --config preproc_experiments/ellipse_cls/presets/disjoint_b0_256.json \
+  --output-dir tmp/ellipse_dev --threads 5
+```
+
+Repeat the full train/validation/test protocol on a fresh confirmation seed:
+
+```bash
+TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf \
+tmp/venv/bin/python -u -m preproc_experiments.ellipse_cls.run \
+  --config preproc_experiments/ellipse_cls/presets/disjoint_b0_256.json \
+  --output-dir tmp/ellipse_confirm_300 --threads 5 --seed 300 --evaluate-test
+```
+
+Use `--seed 400` for the second confirmation. Run CPU jobs sequentially when comparing latency. ImageNet weights are downloaded by torchvision on the first run; subsequent offline runs can set `HF_HUB_OFFLINE=1` with the existing cache.
+
+Each run writes its resolved config, environment, CSV/JSON metrics, histories, checkpoints, and synthetic examples. To reload checkpoints and produce per-image metrics and a prediction panel:
+
+```bash
+TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf \
+tmp/venv/bin/python -u -m preproc_experiments.ellipse_cls.report \
+  --config tmp/ellipse_confirm_300/config.json \
+  --direct-checkpoint tmp/ellipse_confirm_300/staged_early_roi_adapter.pt \
+  --baseline-checkpoint tmp/ellipse_confirm_300/two_stage.pt \
+  --output-dir tmp/ellipse_report --split test --threads 5
+```
+
+Run the tests with:
+
+```bash
+TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf HF_HUB_OFFLINE=1 \
+  tmp/venv/bin/python -m pytest tests/test_ellipse_cls.py tests/test_preproc_experiments.py -q
+```
+
+Verification in the sandbox gave 15/15 passing ellipse tests. The combined run gave 30 passed, 1 skipped, and 2 failed: both failures are pre-existing TorchScript export tests (`test_export_torchscript_lite_roundtrip` and `test_export_parity_check_on_synthetic_val`) because torch 2.16.0+cpu exposes no `torch.jit.load`. The ONNX test skipped because `onnxruntime` is not installed. This experiment does not modify the export code.
+
+## Research references
+
+- Direct ellipse parameter regression: [Ellipse R-CNN](https://arxiv.org/abs/2001.11584).
+- Coordinate regression and spatial pooling: [CoordConv](https://arxiv.org/abs/1807.03247).
+- Uncertainty-based multi-task weighting: [Kendall et al.](https://arxiv.org/abs/1705.07115).
+- Gradient-based task balancing: [GradNorm](https://proceedings.mlr.press/v80/chen18a.html).
+- Dynamic weight averaging and multi-task attention: [DWA/MTAN](https://shikun.io/projects/multi-task-attention-network).
+- Missing/disjoint task supervision: [Joint-Task Regularization](https://arxiv.org/html/2404.01976v1) and [Knowledge Assembly](https://arxiv.org/html/2306.08839v1).
+- Spatial regression with integral localization: [Spatial-Aware Regression for Keypoint Localization](https://openaccess.thecvf.com/content/CVPR2024/papers/Wang_Spatial-Aware_Regression_for_Keypoint_Localization_CVPR_2024_paper.pdf).
+
+## Limits before real-data use
+
+- Synthetic parity does not establish parity on the Paxos images; run the same disjoint protocol on real annotations next.
+- Four values cannot represent arbitrary ellipse rotation.
+- The selected head computes an internal dense mask despite its five-value external API.
+- PR-AUC is threshold-independent; F1, accuracy, and score calibration require separate validation on real data.
+- CPU timings are specific to the recorded thread count and software environment.
