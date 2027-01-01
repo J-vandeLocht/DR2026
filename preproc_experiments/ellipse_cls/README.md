@@ -22,7 +22,7 @@ The available real annotation CSVs do not provide paired supervision for this ex
 
 The realistic synthetic benchmark therefore splits the training frames into 128 ellipse-only and 896 classification-only examples, preserving the approximate 1:7 annotation ratio. Joint training masks the unavailable task loss. The selected recipe goes further and optimizes the two stages separately, which avoids trying to balance gradients from incompatible annotation sets.
 
-Real images were not available in the sandbox. All results below are synthetic and must not be presented as real-data parity.
+Real images were not available in the sandbox. All results below are synthetic and must not be presented as real-data parity. The real-data benchmark driver added below has been smoke-tested end to end on temporary images, but no real fold has been run in the sandbox.
 
 ## Selected architecture
 
@@ -116,6 +116,74 @@ Test F1 was 0.881057 versus 0.884120 and accuracy was 0.947266 for both. Measure
 - On disjoint data, joint moment training reached 0.976292 IoU but only 0.908465 PR-AUC, versus 0.978720 and 0.929306 for the tuned baseline. This motivated staged optimization rather than another loss-coefficient grid.
 - The first 512-frame staged recipe passed seed 100 but failed seed 200 test PR-AUC (0.899759 versus 0.914706). It was not retained as final evidence. Doubling both disjoint training subsets closed the development gap and motivated the final 1,024/512/512 protocol with fresh confirmation seeds.
 
+## Real one-fold A40 benchmark
+
+`run_real.py` runs the experiment on the project's real fold CSVs and raw images. It answers the annotation-mismatch question directly: **the staged disjoint trainer is the solution, so pseudo-groundtruth is not required**. Geometry is learned from the cropping fold and classification from the separate informative-frame fold. Ellipse IoU and classification metrics are therefore reported on their respective validation sets, not falsely presented as paired per-image measurements.
+
+Run the full default grid from the repository root:
+
+```bash
+python -u -m preproc_experiments.ellipse_cls.run_real \
+  --out-dir preproc_experiments/results/ellipse_real \
+  --fold 0 --train-device cuda --amp \
+  --cpu-threads 16 --num-workers 8 --eval-workers 8 --batch-size 32
+```
+
+The default models are:
+
+- `baseline`: the existing training/crop code with **UNet-B0 at 128×128**, largest-CC/ellipse fitting, and **EfficientNet-B0 at 128×128**;
+- `moments_b0_128` and `moments_b0_256`: internal-mask moments with global classification;
+- `moments_roi_b0_256`: moments with final-feature ROI classification;
+- `early_roi_b0_128` and `early_roi_b0_256`: the selected early-ROI/adapter architecture;
+- `early_roi_b1_256` and `early_roi_b2_256`: larger backbones;
+- `early_roi_b2_384`: larger backbone and input resolution.
+
+`early_roi_b1_384` is also implemented and can be selected explicitly. Pooled/flattened heads and the loss-weight grids are not in the default run because the synthetic experiments already showed that they were poor uses of time. Use `--models baseline,early_roi_b0_128,early_roi_b2_384` to select a subset.
+
+Direct models default to 40 geometry epochs and 30 classifier epochs. The baseline defaults to 50 segmentation epochs and 10 classifier epochs, using the existing project optimizers and normal (non-lens-swap) mode. All direct variants use the staged disjoint trainer; no pseudo-labels are created.
+
+For a quick path/output check:
+
+```bash
+python -u -m preproc_experiments.ellipse_cls.run_real \
+  --out-dir tmp/ellipse_real_smoke \
+  --models baseline,early_roi_b0_128 \
+  --geometry-epochs 1 --classifier-epochs 1 \
+  --seg-epochs 1 --baseline-cls-epochs 1 \
+  --max-train-ellipse 32 --max-train-cls 128 \
+  --max-val-ellipse 16 --max-val-cls 128 \
+  --timing-iters 2 --no-amp --no-pretrained
+```
+
+The `--max-*` options are only for smoke tests. In particular, the existing baseline evaluation functions still read the full validation CSVs, so limited-run metrics are not a fair comparison.
+
+### CPU evaluation and timing
+
+Training and model selection use `--train-device` (CUDA on the A40). **Final held-out evaluation and every reported runtime use CPU models.** Baseline validation crops are regenerated on CPU for final evaluation rather than reusing the GPU training crops.
+
+The timing loop uses batch size 1 and preloaded raw frames, so disk decoding is excluded. It includes:
+
+- square padding, resize, normalization, and CLAHE where enabled;
+- direct five-output inference and ellipse decoding; or
+- baseline UNet inference, largest-CC/ellipse fitting, cropping, and classifier inference.
+
+`--cpu-threads`, `--cv2-threads`, `--timing-frames`, `--timing-warmup`, and `--timing-iters` control and record the measurement. `--clahe/--no-clahe` applies only to direct models; the existing baseline always retains its CLAHE classifier transform. Each row records the actual setting as `timing_clahe`. Thus the times depend on the documented CPU setup, not on the GPU used for training.
+
+### Outputs and reuse
+
+The driver writes results incrementally after every model, so a long run leaves usable partial output:
+
+- `results.csv` and `results.json`: metrics, parameters, checkpoints, resolved configs, and full-path `cpu_latency_ms`;
+- `runtime_tradeoff.png`: labeled two-panel PR-AUC/ROC-AUC versus CPU-runtime plot with Pareto frontiers;
+- `config.json` and `environment.json`: fold, grid, hardware, and thread settings;
+- `models/`: checkpoints and histories;
+- `eval/`: baseline summaries and direct per-image ellipse/classification predictions;
+- `errors.json`: any model-specific runtime failures without discarding successful rows.
+
+Add `--reuse-existing` to reload existing checkpoints and crops and repeat only evaluation/timing. Add `--no-reuse-existing` to return to the default training behavior.
+
+The real driver and its temporary-image end-to-end smoke test are covered by `tests/test_ellipse_cls_real.py`. No real fold or A40/CUDA run has been performed in the sandbox; the CPU path, checkpoint reuse, and a two-worker staged run have been verified. The real images and GPU/AMP path still need to be exercised on your machine.
+
 ## Reproduction
 
 Run from the repository root. The experiment used Python 3.12.16, torch 2.16.0+cpu, and torchvision 0.29.2+cpu.
@@ -162,10 +230,12 @@ Run the tests with:
 
 ```bash
 TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf HF_HUB_OFFLINE=1 \
-  tmp/venv/bin/python -m pytest tests/test_ellipse_cls.py tests/test_preproc_experiments.py -q
+  tmp/venv/bin/python -m pytest tests/test_ellipse_cls.py tests/test_ellipse_cls_real.py tests/test_preproc_experiments.py -q
 ```
 
 Verification in the sandbox gave 15/15 passing ellipse tests. The combined run gave 30 passed, 1 skipped, and 2 failed: both failures are pre-existing TorchScript export tests (`test_export_torchscript_lite_roundtrip` and `test_export_parity_check_on_synthetic_val`) because torch 2.16.0+cpu exposes no `torch.jit.load`. The ONNX test skipped because `onnxruntime` is not installed. This experiment does not modify the export code.
+
+After adding the real-data driver, the original and real-data ellipse suites gave **23 passed**. A complete temporary-image smoke run also passed for baseline training, crop generation, direct staged training, CPU evaluation, full-path CPU timing, plot generation, and `--reuse-existing` checkpoint reuse. The final run including the existing preprocessing suite gave **38 passed, 1 skipped, and the same 2 pre-existing TorchScript failures**.
 
 ## Research references
 
