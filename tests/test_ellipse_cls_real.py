@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 import torch
 
+import preproc_experiments.ellipse_cls.real_data as real_data
 from preproc_experiments.ellipse_cls.configs import BaselineConfig, DirectConfig
 from preproc_experiments.ellipse_cls.geometry import decode_ellipse, iou_counts, render_ellipse
 from preproc_experiments.ellipse_cls.models import (build_direct_model, build_image_classifier,
@@ -149,6 +150,27 @@ def test_real_direct_evaluation_details_and_cpu_timing(tmp_path):
     assert cost["clahe"] is False
     assert cost["latency_ms"] > 0
     assert cost["params"] > 0
+
+
+def test_repeated_validation_uses_nonpersistent_workers(tmp_path, monkeypatch):
+    fixture = make_real_fixture(tmp_path)
+    tasks = make_tasks(fixture)
+    config = tiny_direct_config()
+    model = build_direct_model(config).eval()
+    captured = []
+    actual_loader = real_data.DataLoader
+
+    def recording_loader(*args, **kwargs):
+        captured.append(kwargs["persistent_workers"])
+        return actual_loader(*args, **kwargs)
+
+    monkeypatch.setattr(real_data, "DataLoader", recording_loader)
+    for _ in range(3):
+        evaluate_real_direct(
+            model, tasks["ellipse_val"], tasks["cls_val"], config, torch.device("cpu"),
+            batch_size=2, num_workers=2, tasks=("ellipse", "cls"))
+    assert len(captured) == 6
+    assert captured == [False] * 6
 
 
 def test_real_staged_training_checkpoint_and_frozen_geometry(tmp_path):

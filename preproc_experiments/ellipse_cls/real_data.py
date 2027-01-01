@@ -227,7 +227,7 @@ class ClassificationFrameDataset(Dataset):
 
 
 def make_real_loader(dataset, batch_size, training=False, seed=42, weighted=False,
-                     num_workers=0, pin_memory=False):
+                     num_workers=0, pin_memory=False, persistent_workers=False):
     generator = torch.Generator().manual_seed(seed)
     sampler = None
     if training and weighted:
@@ -239,7 +239,8 @@ def make_real_loader(dataset, batch_size, training=False, seed=42, weighted=Fals
                                         num_samples=len(dataset), generator=generator)
     return DataLoader(dataset, batch_size=batch_size, shuffle=training and sampler is None,
                       sampler=sampler, num_workers=num_workers, generator=generator,
-                      pin_memory=pin_memory, persistent_workers=num_workers > 0)
+                      pin_memory=pin_memory,
+                      persistent_workers=persistent_workers and num_workers > 0)
 
 
 def real_task_prior(ellipse_dataset, cls_dataset):

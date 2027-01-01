@@ -1,6 +1,7 @@
 """Staged direct-model training on separate real ellipse and classification folds."""
 
 import copy
+import gc
 
 import numpy as np
 import torch
@@ -73,7 +74,8 @@ def train_direct_real(config: DirectConfig, tasks, device, seed=42, num_workers=
         training=True, seed=seed, input_size=config.img_size, geometric=True)
     ellipse_loader = make_real_loader(
         ellipse_dataset, config.batch_size, training=True, seed=seed,
-        weighted=False, num_workers=num_workers, pin_memory=pin_memory)
+        weighted=False, num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=True)
     optimizer, parameters = _direct_optimizer(model, criterion, config)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=config.staged_epochs)
     history = []
@@ -122,6 +124,7 @@ def train_direct_real(config: DirectConfig, tasks, device, seed=42, num_workers=
     model.load_state_dict(best_state)
     pretrain_best_epoch = best_epoch
     del ellipse_loader
+    gc.collect()
 
     geometry_modules = _frozen_geometry_modules(model)
     for module in geometry_modules:
@@ -152,7 +155,8 @@ def train_direct_real(config: DirectConfig, tasks, device, seed=42, num_workers=
         geometric=config.classifier_geometric_augmentation)
     cls_loader = make_real_loader(
         cls_dataset, config.batch_size, training=True, seed=seed + 1,
-        weighted=True, num_workers=num_workers, pin_memory=pin_memory)
+        weighted=True, num_workers=num_workers, pin_memory=pin_memory,
+        persistent_workers=True)
     best_pr_auc = -float("inf")
     best_epoch = 0
     best_state = None
@@ -208,6 +212,7 @@ def train_direct_real(config: DirectConfig, tasks, device, seed=42, num_workers=
     for parameter in model.parameters():
         parameter.requires_grad_(True)
     del cls_loader
+    gc.collect()
     val_metrics = validate(("ellipse", "cls"))
     return {
         "model": model, "criterion": criterion, "history": history,

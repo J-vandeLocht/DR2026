@@ -201,7 +201,9 @@ The driver writes results incrementally after every model, so a long run leaves 
 - `eval/`: baseline summaries and direct per-image ellipse/classification predictions;
 - `errors.json`: any model-specific runtime failures without discarding successful rows.
 
-Add `--reuse-existing` to reload existing checkpoints and crops and repeat only evaluation/timing. Add `--no-reuse-existing` to return to the default training behavior.
+Add `--reuse-existing` to reload existing checkpoints and crops and repeat only evaluation/timing. Add `--no-reuse-existing` to return to the default training behavior. Baseline segmentation/classifier checkpoints are written during their training loops; a direct-model checkpoint is written after both direct stages finish, so an interrupted direct model must restart while completed baseline stages can be reused.
+
+Validation DataLoaders are non-persistent by default. This prevents worker processes and pipe file descriptors from accumulating across epochs (`OSError: [Errno 24] Too many open files`). Only the geometry and classifier training loaders opt into persistent workers, and each is explicitly released followed by garbage collection at its stage boundary.
 
 The real driver and its temporary-image end-to-end smoke test are covered by `tests/test_ellipse_cls_real.py`. No real fold or A40/CUDA run has been performed in the sandbox; the CPU path, checkpoint reuse, and a two-worker staged run have been verified. The real images and GPU/AMP path still need to be exercised on your machine.
 
