@@ -176,6 +176,8 @@ DRY_RUN=1 bash scripts/preproc_ellipse_real_a40.sh
 
 Smoke mode uses one epoch, limited data, no AMP/pretrained weights, and writes to `tmp/ellipse_real_smoke` by default. The full grid may exceed the supplied one-hour limit; reduce `MODELS` or the epoch variables, or increase `#SBATCH --time` before submitting. `DRY_RUN=1` prints the exact Python command without activating conda or starting training.
 
+The wrapper prefers `SLURM_SUBMIT_DIR` over `BASH_SOURCE`, because SLURM may execute a spooled copy of the script. It also accepts a `REPO_ROOT` override and checks for `preproc_experiments/ellipse_cls/run_real.py` before activating conda, printing the resolved repository path in the job output.
+
 ### CPU evaluation and timing
 
 Training and model selection use `--train-device` (CUDA on the A40). **Final held-out evaluation and every reported runtime use CPU models.** Baseline validation crops are regenerated on CPU for final evaluation rather than reusing the GPU training crops.
@@ -254,7 +256,7 @@ TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf HF_HUB_OFFLINE=1 \
 
 Verification in the sandbox gave 15/15 passing ellipse tests. The combined run gave 30 passed, 1 skipped, and 2 failed: both failures are pre-existing TorchScript export tests (`test_export_torchscript_lite_roundtrip` and `test_export_parity_check_on_synthetic_val`) because torch 2.16.0+cpu exposes no `torch.jit.load`. The ONNX test skipped because `onnxruntime` is not installed. This experiment does not modify the export code.
 
-After adding the real-data driver, the original and real-data ellipse suites gave **25 passed**, including SLURM header/syntax and dry-run command tests. A complete temporary-image smoke run also passed for baseline training, crop generation, direct staged training, CPU evaluation, full-path CPU timing, plot generation, and `--reuse-existing` checkpoint reuse. The final run including the existing preprocessing suite gave **40 passed, 1 skipped, and the same 2 pre-existing TorchScript failures**.
+After adding the real-data driver, the original and real-data ellipse suites gave **26 passed**, including SLURM header/syntax, dry-run command, and spooled-script submission-directory tests. A complete temporary-image smoke run also passed for baseline training, crop generation, direct staged training, CPU evaluation, full-path CPU timing, plot generation, and `--reuse-existing` checkpoint reuse. The final run including the existing preprocessing suite gave **41 passed, 1 skipped, and the same 2 pre-existing TorchScript failures**.
 
 ## Research references
 

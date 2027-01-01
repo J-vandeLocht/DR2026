@@ -258,3 +258,17 @@ def test_slurm_script_dry_run_smoke_and_custom_commands():
     assert "--models baseline,early_roi_b2_256" in custom
     assert "--reuse-existing" in custom
     assert "--cpu-threads 8" in custom
+
+
+def test_slurm_script_uses_submit_dir_for_spooled_copy(tmp_path):
+    repo = Path(__file__).resolve().parents[1]
+    spooled = tmp_path / "slurm_script"
+    spooled.write_text(slurm_script().read_text())
+    for submit_dir in (repo, repo / "scripts"):
+        env = os.environ.copy()
+        env.pop("REPO_ROOT", None)
+        env.update({"DRY_RUN": "1", "SLURM_SUBMIT_DIR": str(submit_dir)})
+        result = subprocess.run(["bash", str(spooled)], cwd=tmp_path, env=env,
+                                check=True, capture_output=True, text=True).stdout
+        assert f"Repository: {repo}" in result
+        assert "preproc_experiments.ellipse_cls.run_real" in result

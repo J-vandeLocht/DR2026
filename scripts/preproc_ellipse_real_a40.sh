@@ -25,9 +25,21 @@
 set -e
 set -o pipefail
 
-REPO_ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+if [ -z "${REPO_ROOT:-}" ]; then
+  REPO_ROOT=${SLURM_SUBMIT_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}
+fi
 cd "$REPO_ROOT"
+if [ ! -f preproc_experiments/ellipse_cls/run_real.py ] && \
+   [ -f ../preproc_experiments/ellipse_cls/run_real.py ]; then
+  cd ..
+fi
+if [ ! -f preproc_experiments/ellipse_cls/run_real.py ]; then
+  echo "ERROR: cannot find preproc_experiments/ellipse_cls/run_real.py from $PWD" >&2
+  echo "Submit from the repository root or set REPO_ROOT to the DR2026 checkout." >&2
+  exit 1
+fi
 export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+echo "Repository: $PWD"
 
 OUT_DIR=${OUT_DIR:-preproc_experiments/results/ellipse_real}
 FOLD=${FOLD:-0}
