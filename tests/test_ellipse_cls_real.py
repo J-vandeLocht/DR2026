@@ -1,5 +1,7 @@
 
+import os
 from pathlib import Path
+import subprocess
 
 import cv2
 import numpy as np
@@ -216,3 +218,43 @@ def test_default_grid_uses_requested_baseline_and_staged_variants():
         assert direct.staged_epochs > 0
         assert direct.staged_order == "ellipse_first"
         assert direct.eval_size == cfg.eval_size
+
+
+def slurm_script():
+    return Path(__file__).resolve().parents[1] / "scripts" / "preproc_ellipse_real_a40.sh"
+
+
+def test_slurm_script_header_and_syntax():
+    script = slurm_script()
+    assert script.read_text().splitlines()[:7] == [
+        "#!/bin/bash",
+        "#SBATCH --nodes=1",
+        "#SBATCH --partition=A40devel",
+        "#SBATCH --time=01:00:00",
+        "#SBATCH --gpus=1",
+        "#SBATCH --ntasks=1",
+        "#SBATCH --cpus-per-task=8",
+    ]
+    subprocess.run(["bash", "-n", str(script)], check=True)
+
+
+def test_slurm_script_dry_run_smoke_and_custom_commands():
+    script = slurm_script()
+    env = os.environ.copy()
+    for key in ("OUT_DIR", "MODELS", "REUSE_EXISTING", "EXTRA"):
+        env.pop(key, None)
+    env.update({"DRY_RUN": "1", "SMOKE": "1"})
+    smoke = subprocess.run(["bash", str(script)], env=env, check=True,
+                           capture_output=True, text=True).stdout
+    assert "--out-dir tmp/ellipse_real_smoke" in smoke
+    assert "--geometry-epochs 1" in smoke
+    assert "--max-train-ellipse 32" in smoke
+    assert "--models baseline,early_roi_b0_128" in smoke
+    assert "--no-amp" in smoke and "--no-pretrained" in smoke
+    env.pop("SMOKE")
+    env.update({"MODELS": "baseline,early_roi_b2_256", "REUSE_EXISTING": "1"})
+    custom = subprocess.run(["bash", str(script)], env=env, check=True,
+                            capture_output=True, text=True).stdout
+    assert "--models baseline,early_roi_b2_256" in custom
+    assert "--reuse-existing" in custom
+    assert "--cpu-threads 8" in custom

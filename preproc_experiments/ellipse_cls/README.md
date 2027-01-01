@@ -157,6 +157,25 @@ python -u -m preproc_experiments.ellipse_cls.run_real \
 
 The `--max-*` options are only for smoke tests. In particular, the existing baseline evaluation functions still read the full validation CSVs, so limited-run metrics are not a fair comparison.
 
+### SLURM on the A40
+
+`scripts/preproc_ellipse_real_a40.sh` uses one node, `A40devel`, one GPU, one task, 8 CPUs, and a one-hour time limit. It activates the existing `job_new` environment and defaults to 8 CPU threads/workers:
+
+```bash
+sbatch scripts/preproc_ellipse_real_a40.sh
+```
+
+Useful variants:
+
+```bash
+MODELS="baseline,early_roi_b0_128,early_roi_b2_256" sbatch scripts/preproc_ellipse_real_a40.sh
+SMOKE=1 sbatch scripts/preproc_ellipse_real_a40.sh
+REUSE_EXISTING=1 sbatch scripts/preproc_ellipse_real_a40.sh
+DRY_RUN=1 bash scripts/preproc_ellipse_real_a40.sh
+```
+
+Smoke mode uses one epoch, limited data, no AMP/pretrained weights, and writes to `tmp/ellipse_real_smoke` by default. The full grid may exceed the supplied one-hour limit; reduce `MODELS` or the epoch variables, or increase `#SBATCH --time` before submitting. `DRY_RUN=1` prints the exact Python command without activating conda or starting training.
+
 ### CPU evaluation and timing
 
 Training and model selection use `--train-device` (CUDA on the A40). **Final held-out evaluation and every reported runtime use CPU models.** Baseline validation crops are regenerated on CPU for final evaluation rather than reusing the GPU training crops.
@@ -235,7 +254,7 @@ TMPDIR=$PWD/tmp TORCH_HOME=$PWD/tmp/torch HF_HOME=$PWD/tmp/hf HF_HUB_OFFLINE=1 \
 
 Verification in the sandbox gave 15/15 passing ellipse tests. The combined run gave 30 passed, 1 skipped, and 2 failed: both failures are pre-existing TorchScript export tests (`test_export_torchscript_lite_roundtrip` and `test_export_parity_check_on_synthetic_val`) because torch 2.16.0+cpu exposes no `torch.jit.load`. The ONNX test skipped because `onnxruntime` is not installed. This experiment does not modify the export code.
 
-After adding the real-data driver, the original and real-data ellipse suites gave **23 passed**. A complete temporary-image smoke run also passed for baseline training, crop generation, direct staged training, CPU evaluation, full-path CPU timing, plot generation, and `--reuse-existing` checkpoint reuse. The final run including the existing preprocessing suite gave **38 passed, 1 skipped, and the same 2 pre-existing TorchScript failures**.
+After adding the real-data driver, the original and real-data ellipse suites gave **25 passed**, including SLURM header/syntax and dry-run command tests. A complete temporary-image smoke run also passed for baseline training, crop generation, direct staged training, CPU evaluation, full-path CPU timing, plot generation, and `--reuse-existing` checkpoint reuse. The final run including the existing preprocessing suite gave **40 passed, 1 skipped, and the same 2 pre-existing TorchScript failures**.
 
 ## Research references
 
