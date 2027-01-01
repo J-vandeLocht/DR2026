@@ -241,6 +241,23 @@ def test_early_roi_staging_trains_adapter_without_changing_geometry():
     assert torch.count_nonzero(result["model"].roi_adapter[-1].weight) > 0
 
 
+def test_early_roi_classifier_is_finite_under_float16_autocast():
+    torch.manual_seed(7)
+    config = DirectConfig(name="tiny_early_roi_amp", head="moments_roi_early",
+                          spatial_level=3, img_size=64, iou_size=64, pretrained=False)
+    model = build_direct_model(config).eval()
+    features = (torch.randn(2, 40, 8, 8) * 1e6).requires_grad_()
+    ellipse = torch.tensor([[0.5, 0.5, 0.01, 0.01],
+                            [0.0, 0.0, 0.006, 1.0]])
+
+    with torch.autocast("cpu", dtype=torch.float16):
+        logit = model._classify_roi_early(features, ellipse)
+
+    assert torch.isfinite(logit).all()
+    logit.sum().backward()
+    assert torch.isfinite(features.grad).all()
+
+
 def test_classifier_first_staging_keeps_frozen_classification_constant():
     splits = tiny_splits()
     config = DirectConfig(name="tiny_classifier_first", head="moments", spatial_level=3,

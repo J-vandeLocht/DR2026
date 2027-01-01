@@ -189,30 +189,34 @@ class EllipseEfficientNet(nn.Module):
         return self.roi_classifier(self.roi_head(roi).flatten(1))
 
     def _classify_roi_early(self, features, ellipse):
-        features = features + self.roi_adapter(features)
-        batch, _, height, width = features.shape
-        cx, cy, rx, ry = [ellipse[:, i] for i in range(4)]
-        half_side = torch.maximum(rx, ry).clamp_min(1e-3) * 1.05
-        x1 = (cx - half_side) * (width - 1)
-        y1 = (cy - half_side) * (height - 1)
-        x2 = (cx + half_side) * (width - 1)
-        y2 = (cy + half_side) * (height - 1)
-        index = torch.arange(batch, device=features.device, dtype=features.dtype).view(-1, 1)
-        boxes = torch.cat([index, x1.view(-1, 1), y1.view(-1, 1),
-                           x2.view(-1, 1), y2.view(-1, 1)], dim=1)
-        roi = roi_align(features, boxes, output_size=(16, 16), spatial_scale=1.0, aligned=True)
-        coordinates = torch.linspace(-1, 1, 16, device=features.device, dtype=features.dtype)
-        yy, xx = torch.meshgrid(coordinates, coordinates, indexing="ij")
-        normalized_rx = (rx / half_side).view(-1, 1, 1)
-        normalized_ry = (ry / half_side).view(-1, 1, 1)
-        radius = (xx.unsqueeze(0) / normalized_rx).square() + (yy.unsqueeze(0) / normalized_ry).square()
-        attention = torch.sigmoid((1.0 - radius) / 0.05).unsqueeze(1)
-        roi = roi * attention
-        level = self.config.spatial_level
-        for layer in self.backbone.features[level + 1:]:
-            roi = layer(roi)
-        pooled = self.roi_head(roi).flatten(1)
-        return self.roi_classifier(self.dropout(pooled))
+        with torch.autocast(device_type=features.device.type, enabled=False):
+            features = features.float()
+            ellipse = ellipse.float()
+            features = features + self.roi_adapter(features)
+            batch, _, height, width = features.shape
+            cx, cy, rx, ry = [ellipse[:, i] for i in range(4)]
+            half_side = torch.maximum(rx, ry).clamp_min(1e-3) * 1.05
+            x1 = (cx - half_side) * (width - 1)
+            y1 = (cy - half_side) * (height - 1)
+            x2 = (cx + half_side) * (width - 1)
+            y2 = (cy + half_side) * (height - 1)
+            index = torch.arange(batch, device=features.device, dtype=features.dtype).view(-1, 1)
+            boxes = torch.cat([index, x1.view(-1, 1), y1.view(-1, 1),
+                               x2.view(-1, 1), y2.view(-1, 1)], dim=1)
+            roi = roi_align(features, boxes, output_size=(16, 16), spatial_scale=1.0, aligned=True)
+            coordinates = torch.linspace(-1, 1, 16, device=features.device, dtype=features.dtype)
+            yy, xx = torch.meshgrid(coordinates, coordinates, indexing="ij")
+            normalized_rx = (rx / half_side).view(-1, 1, 1)
+            normalized_ry = (ry / half_side).view(-1, 1, 1)
+            radius = ((xx.unsqueeze(0) / normalized_rx).square()
+                      + (yy.unsqueeze(0) / normalized_ry).square())
+            attention = torch.sigmoid((1.0 - radius) / 0.05).unsqueeze(1)
+            roi = roi * attention
+            level = self.config.spatial_level
+            for layer in self.backbone.features[level + 1:]:
+                roi = layer(roi)
+            pooled = self.roi_head(roi).flatten(1)
+            return self.roi_classifier(self.dropout(pooled))
 
     def forward(self, images):
         outputs, _ = self.forward_with_mask(images)

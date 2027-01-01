@@ -272,7 +272,11 @@ def _predict_real(model, dataset, config, device, batch_size, num_workers, amp=F
             with torch.autocast(device_type=device.type, enabled=amp and device.type == "cuda"):
                 batch_outputs = model(images)
             outputs.append(batch_outputs.float().cpu())
-    return torch.cat(outputs), eval_dataset
+    outputs = torch.cat(outputs)
+    if not torch.isfinite(outputs).all():
+        raise RuntimeError(
+            f"Non-finite direct-model outputs for {type(dataset).__name__} on {device.type}")
+    return outputs, eval_dataset
 
 
 def evaluate_real_direct(model, ellipse_dataset, cls_dataset, config, device,

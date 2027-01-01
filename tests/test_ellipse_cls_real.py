@@ -152,6 +152,20 @@ def test_real_direct_evaluation_details_and_cpu_timing(tmp_path):
     assert cost["params"] > 0
 
 
+def test_real_evaluation_rejects_nonfinite_outputs(tmp_path):
+    fixture = make_real_fixture(tmp_path)
+    tasks = make_tasks(fixture)
+    config = tiny_direct_config()
+    model = build_direct_model(config).eval()
+    with torch.no_grad():
+        model.roi_classifier.bias.fill_(float("nan"))
+
+    with pytest.raises(RuntimeError, match="Non-finite direct-model outputs"):
+        evaluate_real_direct(
+            model, tasks["ellipse_val"], tasks["cls_val"], config, torch.device("cpu"),
+            batch_size=2, num_workers=0, tasks=("cls",))
+
+
 def test_repeated_validation_uses_nonpersistent_workers(tmp_path, monkeypatch):
     fixture = make_real_fixture(tmp_path)
     tasks = make_tasks(fixture)

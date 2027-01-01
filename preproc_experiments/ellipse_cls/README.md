@@ -35,6 +35,8 @@ The selected `moments_roi_early` model uses EfficientNet-B0 at 256x256:
 5. Align a square ROI around the predicted ellipse, with the same 5% margin as the existing crop pipeline, and suppress features outside a soft elliptical mask.
 6. Run the remaining EfficientNet blocks on the 16x16 ROI, apply the ROI head and dropout, and produce one classification logit.
 
+The early-ROI classification path explicitly uses float32 even when the surrounding training or validation pass uses AMP. This prevents float16 overflow in the ROI attention and remaining blocks from producing NaN logits; geometry training can still use AMP. Real evaluation also rejects non-finite outputs with a model-specific `RuntimeError` before metric calculation.
+
 The two-stage reference remains UNet-B0 at 128x128, connected-component/ellipse fitting, and EfficientNet-B0 classification at 128x128 on the fitted crop. Both are evaluated at 256x256 for geometric metrics.
 
 ## Losses and task balancing
