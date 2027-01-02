@@ -179,17 +179,17 @@ def test_multi_fold_driver_reuses_shared_assets_and_aggregates(tmp_path, monkeyp
     assert json.loads((tmp_path / "summary.json").read_text())["complete"] is True
 
 
-def a40short_script():
-    return Path(__file__).resolve().parents[1] / "scripts" / "preproc_ellipse_real_a40short_5fold.sh"
+def a40medium_script():
+    return Path(__file__).resolve().parents[1] / "scripts" / "preproc_ellipse_real_a40medium_5fold.sh"
 
 
-def test_a40short_header_and_selected_model_dry_run():
-    script = a40short_script()
+def test_a40medium_header_and_selected_model_dry_run():
+    script = a40medium_script()
     assert script.read_text().splitlines()[:7] == [
         "#!/bin/bash",
         "#SBATCH --nodes=1",
-        "#SBATCH --partition=A40short",
-        "#SBATCH --time=08:00:00",
+        "#SBATCH --partition=A40medium",
+        "#SBATCH --time=24:00:00",
         "#SBATCH --gpus=1",
         "#SBATCH --ntasks=1",
         "#SBATCH --cpus-per-task=8",
@@ -197,7 +197,8 @@ def test_a40short_header_and_selected_model_dry_run():
     subprocess.run(["bash", "-n", str(script)], check=True)
     repo = Path(__file__).resolve().parents[1]
     env = os.environ.copy()
-    for key in ("OUT_DIR", "FOLDS", "MODELS", "REUSE_EXISTING", "SMOKE", "EXTRA", "REPO_ROOT"):
+    for key in ("OUT_DIR", "FOLDS", "MODELS", "REUSE_EXISTING", "SMOKE", "EXTRA", "REPO_ROOT",
+                "BATCH_SIZE", "PATIENCE"):
         env.pop(key, None)
     env.update({"DRY_RUN": "1", "SLURM_SUBMIT_DIR": str(repo)})
     output = subprocess.run(["bash", str(script)], env=env, check=True,
@@ -206,16 +207,31 @@ def test_a40short_header_and_selected_model_dry_run():
     assert ("--models baseline,moments_b0_128,early_roi_b0_128,early_roi_b0_256,"
             "moments_roi_b0_256,moments_roi_b0_128") in output
     assert "--out-dir preproc_experiments/results/ellipse_real_5fold" in output
+    assert "--batch-size 256" in output
+    assert "--patience 5" in output
     assert "--reuse-existing" in output
 
+    env.update({"BATCH_SIZE": "128", "PATIENCE": "5"})
+    fallback = subprocess.run(["bash", str(script)], env=env, check=True,
+                              capture_output=True, text=True).stdout
+    assert "--batch-size 128" in fallback
+    assert "--patience 5" in fallback
 
-def test_a40short_smoke_and_spooled_submission(tmp_path):
-    script = a40short_script()
+    env.update({"BATCH_SIZE": "32", "PATIENCE": "8"})
+    custom = subprocess.run(["bash", str(script)], env=env, check=True,
+                            capture_output=True, text=True).stdout
+    assert "--batch-size 32" in custom
+    assert "--patience 8" in custom
+
+
+def test_a40medium_smoke_and_spooled_submission(tmp_path):
+    script = a40medium_script()
     repo = Path(__file__).resolve().parents[1]
     spooled = tmp_path / "slurm_script"
     spooled.write_text(script.read_text())
     env = os.environ.copy()
-    for key in ("OUT_DIR", "FOLDS", "MODELS", "REUSE_EXISTING", "EXTRA", "REPO_ROOT"):
+    for key in ("OUT_DIR", "FOLDS", "MODELS", "REUSE_EXISTING", "EXTRA", "REPO_ROOT",
+                "BATCH_SIZE", "PATIENCE"):
         env.pop(key, None)
     env.update({"DRY_RUN": "1", "SMOKE": "1", "SLURM_SUBMIT_DIR": str(repo / "scripts")})
     output = subprocess.run(["bash", str(spooled)], cwd=tmp_path, env=env, check=True,
@@ -224,4 +240,5 @@ def test_a40short_smoke_and_spooled_submission(tmp_path):
     assert "--out-dir tmp/ellipse_real_5fold_smoke" in output
     assert "--folds 0,1" in output
     assert "--models baseline,moments_roi_b0_128,early_roi_b0_128" in output
+    assert "--patience 0" in output
     assert "--no-amp" in output and "--no-pretrained" in output

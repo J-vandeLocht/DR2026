@@ -182,19 +182,30 @@ Smoke mode uses one epoch, limited data, no AMP/pretrained weights, and writes t
 
 The wrapper prefers `SLURM_SUBMIT_DIR` over `BASH_SOURCE`, because SLURM may execute a spooled copy of the script. It also accepts a `REPO_ROOT` override and checks for `preproc_experiments/ellipse_cls/run_real.py` before activating conda, printing the resolved repository path in the job output.
 
-### Final five-fold comparison on A40short
+### Final five-fold comparison on A40medium
 
 Submit the selected six-model comparison with:
 
 ```bash
-sbatch scripts/preproc_ellipse_real_a40short_5fold.sh
+sbatch scripts/preproc_ellipse_real_a40medium_5fold.sh
 ```
 
-The script requests one `A40short` GPU for eight hours and defaults to folds `0,1,2,3,4` and exactly:
+The script requests one `A40medium` GPU for 24 hours and defaults to folds `0,1,2,3,4` and exactly:
 
 ```text
 baseline,moments_b0_128,early_roi_b0_128,early_roi_b0_256,moments_roi_b0_256,moments_roi_b0_128
 ```
+
+Training uses batch size 256, evaluation uses batch size 64, and early stopping uses patience 5 for every stage. Memory was estimated with `saved_tensors_hooks` during actual geometry/classifier backward passes, including the staged frozen modules and losses. The estimate combines FP32 parameters, gradients and two Adam moments with the measured saved activations and a 2×/3× backward-workspace allowance. The worst selected stage is 256×256 geometry, with 37.53 MiB of saved activations per image:
+
+| Training batch | Estimated peak with 2× allowance | Estimated peak with 3× allowance |
+|---:|---:|---:|
+| 128 | 9.40 GiB | 14.09 GiB |
+| **256 (default)** | **18.78 GiB** | **28.16 GiB** |
+| 512 | 37.55 GiB | 56.32 GiB |
+| 1024 | 75.07 GiB | 112.61 GiB |
+
+Thus 256 has substantial headroom on a 48 GB A40, while 1024 is not safe. These estimates cover only the selected B0 128/256 models; optional B1/B2 backbones and 384×384 inputs require a new measurement and a lower batch. Exact cuDNN workspaces and allocator fragmentation still require confirmation on the cluster. If OOM occurs, use `BATCH_SIZE=128`, then 64 or 32 if needed. The small ellipse folds also favor a lower batch for optimization: roughly 332 training ellipses provide only two batches per epoch at 256, versus three at 128 and six at 64. Use 128 or 64 if the larger batch underfits, especially with patience 5. All models and folds use the same settings within this final comparison; its training dynamics should not be compared directly with the earlier batch-32/patience-8 runs.
 
 The multi-fold driver first trains or reuses baseline segmentation checkpoints for every home fold represented in the informative split (all five for the final run) in one shared asset directory. It then generates each informative frame's crops with the segmentation model for that frame's home fold. Fallback cropping is explicitly disabled. A completion marker is written only after all required home folds finish; missing checkpoints, fallback models, or incomplete crop assets are errors. Each outer fold subsequently reuses those shared assets for its baseline classifier and evaluation, while every direct model trains independently on that fold's disjoint ellipse/classification splits. Overriding `FOLDS` changes the outer comparison folds, not the required home-fold asset coverage.
 
@@ -206,7 +217,7 @@ Outputs are written incrementally:
 - `runtime_tradeoff.png`: mean runtime-versus-PR-AUC/ROC-AUC plot, labeled partial until all requested model/fold rows exist;
 - `status.json`: completed and missing models for each fold.
 
-`REUSE_EXISTING=1` is the default so an interrupted eight-hour job can be resubmitted without retraining completed checkpoints. Use `REUSE_EXISTING=0` to retrain, `FOLDS` or `MODELS` to override the grid, `DRY_RUN=1 bash scripts/preproc_ellipse_real_a40short_5fold.sh` to print the command, and `SMOKE=1` for a limited two-fold path check. Smoke metrics are not comparable. Five folds with these epoch settings may still exceed eight hours; completed checkpoints make a further resume possible.
+`REUSE_EXISTING=1` is the default so an interrupted 24-hour job can be resubmitted without retraining completed checkpoints. Use `REUSE_EXISTING=0` to retrain, `FOLDS` or `MODELS` to override the grid, `DRY_RUN=1 bash scripts/preproc_ellipse_real_a40medium_5fold.sh` to print the command, and `SMOKE=1` for a limited two-fold path check. Smoke metrics are not comparable. Completed checkpoints make a further resume possible if the job reaches its time limit.
 
 The equivalent Python entry point is:
 
@@ -215,7 +226,7 @@ python -u -m preproc_experiments.ellipse_cls.run_real \
   --out-dir preproc_experiments/results/ellipse_real_5fold \
   --folds 0,1,2,3,4 \
   --models baseline,moments_b0_128,early_roi_b0_128,early_roi_b0_256,moments_roi_b0_256,moments_roi_b0_128 \
-  --train-device cuda --amp --reuse-existing
+  --train-device cuda --amp --batch-size 256 --patience 5 --reuse-existing
 ```
 
 ### CPU evaluation and timing
