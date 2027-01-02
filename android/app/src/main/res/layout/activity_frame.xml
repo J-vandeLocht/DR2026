@@ -101,6 +101,7 @@
                     android:padding="12dp">
 
                     <TextView
+                        android:id="@+id/labelMask"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/label_mask"
@@ -130,6 +131,7 @@
                     android:padding="12dp">
 
                     <TextView
+                        android:id="@+id/labelCrop"
                         android:layout_width="match_parent"
                         android:layout_height="wrap_content"
                         android:text="@string/label_crop"

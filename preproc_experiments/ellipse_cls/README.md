@@ -258,6 +258,19 @@ Validation DataLoaders are non-persistent by default. This prevents worker proce
 
 The real driver and its temporary-image end-to-end smoke test are covered by `tests/test_ellipse_cls_real.py`. No real fold or A40/CUDA run has been performed in the sandbox; the CPU path, checkpoint reuse, and a two-worker staged run have been verified. The real images and GPU/AMP path still need to be exercised on your machine.
 
+### Android ONNX export
+
+Export `early_roi_b0_128` as one decoded five-output ONNX model for the second Android model option:
+
+```bash
+python -u -m preproc_experiments.ellipse_cls.export_onnx \
+  --checkpoint preproc_experiments/results/ellipse_real/models/early_roi_b0_128/direct_fold_0.pt \
+  --out android/app/src/main/assets/early_roi_b0_128.onnx \
+  --fold 0 --parity 8
+```
+
+For the five-fold run, use `preproc_experiments/results/ellipse_real_5fold/fold_0/models/early_roi_b0_128/direct_fold_0.pt`. The output layout is `[cx,cy,rx,ry,class_logit]`, normalized to the square-padded input. The class logit is not an ellipse objectness score. See `android/app/src/main/assets/README.md` for model selection, metadata, parity options, and mobile `RoiAlign` validation.
+
 ## Reproduction
 
 Run from the repository root. The experiment used Python 3.12.16, torch 2.16.0+cpu, and torchvision 0.29.2+cpu.

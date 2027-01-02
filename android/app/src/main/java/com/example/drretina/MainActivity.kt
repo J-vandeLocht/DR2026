@@ -4,6 +4,10 @@ import android.content.ActivityNotFoundException
 import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
+import android.view.View
+import android.widget.AdapterView
+import android.widget.ArrayAdapter
+import android.widget.Spinner
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
@@ -63,6 +67,22 @@ class MainActivity : AppCompatActivity() {
         }
         setContentView(R.layout.activity_main)
         setSupportActionBar(findViewById<Toolbar>(R.id.toolbar))
+
+        val modelSpinner = findViewById<Spinner>(R.id.spinModel)
+        val modelAdapter = ArrayAdapter.createFromResource(
+            this, R.array.model_options, android.R.layout.simple_spinner_item
+        ).also { it.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item) }
+        modelSpinner.adapter = modelAdapter
+        modelSpinner.setSelection(ModelOption.load(this).ordinal)
+        modelSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?, view: View?, position: Int, id: Long
+            ) {
+                ModelOption.save(this@MainActivity, ModelOption.fromIndex(position))
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) = Unit
+        }
 
         findViewById<MaterialButton>(R.id.btnFrame).setOnClickListener {
             startActivity(Intent(this, FrameActivity::class.java))

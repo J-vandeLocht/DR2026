@@ -7,7 +7,10 @@
     <string name="capture_not_saved">No video was saved. Nothing will be analyzed.</string>
     <string name="capture_unavailable">No camera app is available on this device.</string>
     <string name="capture_failed">The capture could not be started or read. Nothing will be analyzed.</string>
+    <string name="label_model_option">Model</string>
     <string name="pick_photo">Pick fundus photo</string>
+    <string name="label_mask_direct">Predicted ellipse overlay (early ROI)</string>
+    <string name="label_crop_direct">Ellipse crop for display — classification uses the full frame</string>
     <string name="pick_video">Pick video (mp4, whole clip)</string>
     <string name="replay">Replay video</string>
     <string name="running">Running seg + cls on CPU…</string>
@@ -24,6 +27,10 @@
     <string name="label_seg_fps">Seg fps</string>
     <string name="label_cls_fps">Cls fps</string>
     <string name="label_confidence_threshold">Confidence</string>
+    <string-array name="model_options">
+        <item>Two-stage UNet + classifier</item>
+        <item>Early ROI single model (experimental)</item>
+    </string-array>
     <string-array name="threshold_options">
         <item>0.05</item>
         <item>0.10</item>

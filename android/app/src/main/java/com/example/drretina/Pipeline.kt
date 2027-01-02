@@ -41,6 +41,9 @@ fun <T> timed(label: String, timings: MutableList<Pair<String, Long>>, block: ()
  *   cls: crop -> resize clsSize -> CLAHE (LAB-L, clip 2.0, tile 8x8, black stays black)
  *        -> ImageNet normalize -> cls_fold_0.onnx -> sigmoid(logit) = informative prob
  *
+ *   early ROI: pad-to-square -> resize + CLAHE -> ImageNet normalize ->
+ *        early_roi_b0_128.onnx -> normalized cx/cy/rx/ry + informative logit.
+ *
  * Models are loaded from assets; the int8 variant (*_int8.onnx) is preferred if present.
  */
 class Pipeline(private val context: Context) {
@@ -50,6 +53,12 @@ class Pipeline(private val context: Context) {
     lateinit var segSession: OrtSession
         private set
     lateinit var clsSession: OrtSession
+        private set
+    lateinit var directSession: OrtSession
+        private set
+    var modelOption = ModelOption.TWO_STAGE
+        private set
+    var directSize = 128
         private set
     var segSize = 128  // overwritten by inputSizeOf(segSession) at load
         private set
@@ -61,7 +70,14 @@ class Pipeline(private val context: Context) {
         if (!OpenCVLoader.initDebug()) throw VideoError.OpenCVInitFailed()
         AppLog.optimization("OpenCV native libraries loaded successfully")
         ortEnv = OrtEnvironment.getEnvironment()
+        modelOption = ModelOption.load(context)
+        when (modelOption) {
+            ModelOption.TWO_STAGE -> loadTwoStageModels(expectedInputSize)
+            ModelOption.EARLY_ROI -> loadEarlyRoiModel(expectedInputSize)
+        }
+    }
 
+    private fun loadTwoStageModels(expectedInputSize: Int) {
         val segAsset = modelAsset("seg_fold_0.onnx")
         val clsAsset = modelAsset("cls_fold_0.onnx")
 
@@ -99,12 +115,33 @@ class Pipeline(private val context: Context) {
         AppLog.log("models loaded: seg=${segSize}px cls=${clsSize}px (expected ${expectedInputSize}px)")
     }
 
-    fun loadedModelNames(): String =
-        "${modelAsset("seg_fold_0.onnx")} (${segSize}px) · ${modelAsset("cls_fold_0.onnx")} (${clsSize}px)"
+    private fun loadEarlyRoiModel(expectedInputSize: Int) {
+        val asset = modelAsset("early_roi_b0_128.onnx")
+        if (asset.contains("_int8")) {
+            AppLog.optimization("early ROI model: using int8 quantized variant ($asset)")
+        } else {
+            AppLog.log("early ROI model: using fp32 variant ($asset)")
+        }
+        directSession = ortEnv.createSession(assetFilePath(asset), OrtSession.SessionOptions())
+        directSize = inputSizeOf(directSession)
+        segSize = directSize
+        clsSize = directSize
+        if (directSize != expectedInputSize) {
+            throw VideoError.ModelInputMismatch(asset, directSize, expectedInputSize)
+        }
+        AppLog.log("early ROI model loaded: ${directSize}px (expected ${expectedInputSize}px)")
+    }
+
+    fun loadedModelNames(): String = when (modelOption) {
+        ModelOption.TWO_STAGE ->
+            "${modelAsset("seg_fold_0.onnx")} (${segSize}px) · ${modelAsset("cls_fold_0.onnx")} (${clsSize}px)"
+        ModelOption.EARLY_ROI -> "${modelAsset("early_roi_b0_128.onnx")} (${directSize}px)"
+    }
 
     fun close() {
         try { if (::segSession.isInitialized) segSession.close() } catch (_: Exception) {}
         try { if (::clsSession.isInitialized) clsSession.close() } catch (_: Exception) {}
+        try { if (::directSession.isInitialized) directSession.close() } catch (_: Exception) {}
         try { if (::ortEnv.isInitialized) ortEnv.close() } catch (_: Exception) {}
     }
 
@@ -285,7 +322,7 @@ class Pipeline(private val context: Context) {
 
     /** cls input prep: resize clsSize, CLAHE on LAB-L (clip 2.0, tile 8x8, black stays black),
      *  ImageNet normalize -> NCHW OnnxTensor. */
-    fun clsPrepTensor(cropBgr: Mat): OnnxTensor {
+    fun clsPrepTensor(cropBgr: Mat, interpolation: Int = Imgproc.INTER_LINEAR): OnnxTensor {
         val rgb = Mat()
         val resized = Mat()
         val maxc = Mat()
@@ -298,7 +335,10 @@ class Pipeline(private val context: Context) {
         val labCh = ArrayList<Mat>()
         try {
             Imgproc.cvtColor(cropBgr, rgb, Imgproc.COLOR_BGR2RGB)
-            Imgproc.resize(rgb, resized, Size(clsSize.toDouble(), clsSize.toDouble()))
+            Imgproc.resize(
+                rgb, resized, Size(clsSize.toDouble(), clsSize.toDouble()),
+                0.0, 0.0, interpolation,
+            )
 
             Core.split(resized, ch)
             Core.max(ch[0], ch[1], maxc)
@@ -325,6 +365,107 @@ class Pipeline(private val context: Context) {
             merged.release()
             out.release()
         }
+    }
+
+    // ---- direct five-output early ROI -------------------------------------
+
+    data class DirectFramePrediction(
+        val ellipse: EllipseParams,
+        val crop: NormalizedCrop,
+        val probability: Float,
+    )
+
+    data class DirectAnalysis(
+        val ellipse: EllipseParams,
+        val probability: Float,
+        val mask: Mat,
+        val crop: Mat,
+    )
+
+    /** Run the single direct model on a square-padded BGR frame. */
+    fun directPredictSquare(square: Mat): DirectFramePrediction {
+        if (modelOption != ModelOption.EARLY_ROI) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("Direct inference requires the early ROI model option")
+            )
+        }
+        val values = runOnnx(directSession, clsPrepTensor(square, Imgproc.INTER_AREA))
+        if (values.size != 5) {
+            throw VideoError.AnalysisFailed(
+                IllegalStateException("Early ROI ONNX must return five values, got ${values.size}")
+            )
+        }
+        val ellipse = EllipseParams(
+            values[0].toDouble(),
+            values[1].toDouble(),
+            2.0 * values[2].toDouble(),
+            2.0 * values[3].toDouble(),
+            0.0,
+        )
+        val mask = Mat.zeros(directSize, directSize, CvType.CV_8UC1)
+        try {
+            renderNormalizedEllipse(mask, ellipse, directSize, directSize)
+            val geometry = cropGeometry(mask) ?: throw VideoError.AnalysisFailed(
+                IllegalStateException("Early ROI produced an empty ellipse mask")
+            )
+            val crop = NormalizedCrop(
+                geometry.centerX / directSize,
+                geometry.centerY / directSize,
+                geometry.size.toDouble() / directSize,
+            )
+            return DirectFramePrediction(ellipse, crop, sigmoid(values[4]))
+        } finally {
+            mask.release()
+        }
+    }
+
+    /** Direct full-frame analysis; the returned crop is for display only. */
+    fun directAnalyze(bgr: Mat): DirectAnalysis {
+        val padded = padToSquare(bgr)
+        val prediction = try {
+            directPredictSquare(padded.sq)
+        } finally {
+            padded.sq.release()
+        }
+        val ellipse = prediction.ellipse.toNative(padded.side, padded.xOff, padded.yOff)
+        val nativeCrop = prediction.crop.toNative(padded.side, padded.xOff, padded.yOff)
+        val mask = Mat.zeros(bgr.rows(), bgr.cols(), CvType.CV_8UC1)
+        try {
+            renderNativeEllipse(mask, ellipse)
+            val crop = cropFromMask(
+                bgr,
+                mask,
+                CropGeometry(nativeCrop.centerX, nativeCrop.centerY, nativeCrop.size),
+            )
+            return DirectAnalysis(ellipse, prediction.probability, mask, crop)
+        } catch (error: Throwable) {
+            mask.release()
+            throw error
+        }
+    }
+
+    private fun renderNormalizedEllipse(mask: Mat, ellipse: EllipseParams, width: Int, height: Int) {
+        Imgproc.ellipse(
+            mask,
+            Point(ellipse.centerX * width, ellipse.centerY * height),
+            Size(
+                max(1.0, ellipse.width * width / 2.0),
+                max(1.0, ellipse.height * height / 2.0),
+            ),
+            ellipse.angle, 0.0, 360.0, Scalar(1.0), -1,
+        )
+    }
+
+    private fun renderNativeEllipse(mask: Mat, ellipse: EllipseParams) {
+        Imgproc.ellipse(
+            mask,
+            Point(ellipse.centerX, ellipse.centerY),
+            Size(
+                max(1.0, ellipse.width / 2.0),
+                max(1.0, ellipse.height / 2.0),
+            ),
+            ellipse.angle, 0.0, 360.0, Scalar(1.0), -1,
+        )
     }
 
     // ---- ONNX / tensors ----------------------------------------------------
