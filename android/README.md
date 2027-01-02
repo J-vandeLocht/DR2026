@@ -3,11 +3,13 @@
 The `android/` folder **is a complete, self-contained Android Studio project** — open it
 directly, no "New Project", no file copying.
 
-It runs the two chosen fold-0 models fully on the phone (no server, no internet):
+It runs the selected fold-0 model option fully on the phone (no server, no internet):
 
-- **seg** `unetpp_b0_128` (UNet++ / EfficientNet-B0 @ 128×128): fundus mask
-  → largest connected component → ellipse fit → square retina crop
-- **cls** `cls_b0_128` (EfficientNet-B0 @ 128×128 + CLAHE): informative-frame probability
+- **Two-stage:** **seg** `unetpp_b0_128` (UNet++ / EfficientNet-B0 @ 128×128): fundus mask
+  → largest connected component → ellipse fit → square retina crop, then **cls**
+  `cls_b0_128` (EfficientNet-B0 @ 128×128 + CLAHE) for the informative-frame probability.
+- **Early ROI (experimental):** one `early_roi_b0_128` EfficientNet-B0 @ 128×128
+  producing normalized `(cx, cy, rx, ry)` and an informative-frame logit in one inference.
 
 The app follows the server pipeline's processing stages
 (`preproc_experiments/crops.py`, `preproc_experiments/transforms.py`,
@@ -36,6 +38,35 @@ python -u -m preproc_experiments.export_mobile --stage cls --backend onnx \
 This writes `seg_fold_0.onnx` (~32 MB) and `cls_fold_0.onnx` (~16 MB) next to the
 checkpoints. Parity lines must show `max|logit diff|` ≈ 0 (seg IoU must equal the
 eager value).
+
+### Optional: export the early ROI single model
+
+Use the new branch and export the decoded five-output model directly into assets:
+
+```bash
+git checkout vibe/android-early-roi-onnx-c1c096 && git pull
+python -u -m preproc_experiments.ellipse_cls.export_onnx \
+  --checkpoint preproc_experiments/results/ellipse_real/models/early_roi_b0_128/direct_fold_0.pt \
+  --out android/app/src/main/assets/early_roi_b0_128.onnx \
+  --fold 0 --parity 8
+```
+
+For the five-fold checkpoint, replace the checkpoint path with
+`preproc_experiments/results/ellipse_real_5fold/fold_0/models/early_roi_b0_128/direct_fold_0.pt`.
+The export writes `early_roi_b0_128.onnx` (~16 MB) and an `.onnx.json` parity report.
+If the PC has a separate clone, copy the model with:
+
+```bash
+scp s6jovand@login-01:~/job/DR2026/android/app/src/main/assets/early_roi_b0_128.onnx \
+  android/app/src/main/assets/
+```
+
+The output layout is `[cx, cy, rx, ry, class_logit]`, normalized to the square-padded
+input. `sigmoid(class_logit)` is an informative-frame score, **not** an ellipse
+objectness score or a guaranteed calibrated probability. Classification uses the full
+padded frame; the single-frame crop is for display only. Select **Early ROI single model
+(experimental)** in the main-screen model dropdown. See `app/src/main/assets/README.md`
+for parity options and mobile `RoiAlign` validation requirements.
 
 ## Step 1 — open the project on your computer (one path, no copying)
 
@@ -95,8 +126,9 @@ directory from a freshly pulled clone (see Step 1).
    First run installs the app (~50 MB, the two models) and launches it.
 3. No phone? Emulator: right sidebar → **Device Manager** → **Create Device** → Pixel 7 +
    API 34 image → download → ▶.
-4. The app opens on a **menu with three pages**: **Single frame**, **Single video**, and
-   **Capture video**.
+4. The app opens on a **model dropdown and a menu with three pages**: **Single frame**,
+   **Single video**, and **Capture video**. The dropdown chooses the two-stage pipeline
+   or the experimental early ROI single model; only the selected option's assets are needed.
    - *Single frame*: tap **"Pick fundus photo"** → choose an image. To get a real test
      frame onto the phone: `adb push frame.png /sdcard/Pictures/` (scp one from the
      server's `cropping/frames_to_annotate_larger/` first). The page shows the original,

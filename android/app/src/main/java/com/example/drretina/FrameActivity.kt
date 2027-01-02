@@ -1,5 +1,6 @@
 package com.example.drretina
 
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import android.os.Bundle
@@ -13,6 +14,7 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.core.content.ContextCompat
 import org.opencv.core.Core
+import org.opencv.core.Mat
 
 /**
  * Single-frame page: pick a photo -> seg (seg_fold_0.onnx) -> largest-CC + ellipse lens
@@ -53,6 +55,10 @@ class FrameActivity : AppCompatActivity() {
         try {
             pipeline = Pipeline(this)
             pipeline.loadModels(MODEL_INPUT)
+            if (pipeline.modelOption == ModelOption.EARLY_ROI) {
+                findViewById<TextView>(R.id.labelMask).setText(R.string.label_mask_direct)
+                findViewById<TextView>(R.id.labelCrop).setText(R.string.label_crop_direct)
+            }
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
         } catch (e: VideoError) {
@@ -93,6 +99,14 @@ class FrameActivity : AppCompatActivity() {
                         )
                 }
                 val frame = timed("bitmap->BGR Mat", timings) { pipeline.bitmapToBgr(bitmap) }
+                if (pipeline.modelOption == ModelOption.EARLY_ROI) {
+                    try {
+                        runDirectPipeline(bitmap, frame, timings, wall0, logPath)
+                    } finally {
+                        frame.release()
+                    }
+                    return@Thread
+                }
 
                 // ---- seg stage: pad-to-square, ONNX @segSize, prob back at frame res ----
                 val frameProb = timed("seg @${pipeline.segSize} (pad+ONNX+resize)", timings) {
@@ -160,6 +174,51 @@ class FrameActivity : AppCompatActivity() {
                 }
             }
         }.start()
+    }
+
+    private fun runDirectPipeline(
+        bitmap: Bitmap,
+        frame: Mat,
+        timings: MutableList<Pair<String, Long>>,
+        wall0: Long,
+        logPath: String,
+    ) {
+        val analysis = timed("early ROI @${pipeline.directSize} (pad+CLAHE+ONNX)", timings) {
+            pipeline.directAnalyze(frame)
+        }
+        try {
+            val probability = analysis.probability
+            val outBitmaps = timed("output bitmaps (crop + ellipse overlay)", timings) {
+                Pair(
+                    pipeline.bgrToBitmap(analysis.crop),
+                    pipeline.maskOverlay(
+                        bitmap, analysis.mask, ContextCompat.getColor(this, R.color.mask_green)
+                    ),
+                )
+            }
+            val wallMs = (System.nanoTime() - wall0) / 1_000_000
+            runOnUiThread {
+                setBusy(false)
+                imgOriginal.setImageBitmap(bitmap)
+                imgOverlay.setImageBitmap(outBitmaps.second)
+                imgCrop.setImageBitmap(outBitmaps.first)
+                txtResult.text = "Informative frame: %.1f %%".format(probability * 100)
+                txtResult.setTextColor(
+                    ContextCompat.getColor(this, if (probability >= 0.5f) R.color.good else R.color.bad)
+                )
+                txtTimings.text = timings.joinToString("\n") { "${it.first}:  ${it.second} ms" } +
+                    "\ntotal:  $wallMs ms" +
+                    "\nlog: $logPath"
+            }
+            AppLog.log(
+                "direct done in ${wallMs} ms, cls=$probability, " +
+                    "ellipse=${analysis.ellipse}, timings=" +
+                    timings.joinToString(", ") { "${it.first}=${it.second}ms" }
+            )
+        } finally {
+            analysis.mask.release()
+            analysis.crop.release()
+        }
     }
 
     private fun setBusy(busy: Boolean) {

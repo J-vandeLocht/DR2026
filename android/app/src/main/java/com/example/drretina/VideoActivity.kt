@@ -195,7 +195,7 @@ class VideoActivity : AppCompatActivity() {
         }
 
         btnPickVideo.setOnClickListener {
-            spinSegFps.isEnabled = true
+            spinSegFps.isEnabled = pipeline.modelOption == ModelOption.TWO_STAGE
             spinClsFps.isEnabled = true
             pickVideo.launch("video/*")
         }
@@ -208,6 +208,10 @@ class VideoActivity : AppCompatActivity() {
         try {
             pipeline = Pipeline(this)
             pipeline.loadModels(MODEL_INPUT)
+            spinSegFps.isEnabled = pipeline.modelOption == ModelOption.TWO_STAGE
+            if (pipeline.modelOption == ModelOption.EARLY_ROI) {
+                spinSegFps.setSelection(spinClsFps.selectedItemPosition)
+            }
             modelsReady = true
             txtResult.setText(R.string.ready)
             txtTimings.text = "models: ${pipeline.loadedModelNames()}"
@@ -301,8 +305,12 @@ class VideoActivity : AppCompatActivity() {
     }
 
     private fun processVideo(uri: Uri) {
-        val segFpsSel = (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
         val clsFpsSel = (spinClsFps.selectedItem as String).toFloat().coerceAtLeast(1f)
+        val segFpsSel = if (pipeline.modelOption == ModelOption.EARLY_ROI) {
+            clsFpsSel
+        } else {
+            (spinSegFps.selectedItem as String).toFloat().coerceAtLeast(1f)
+        }
         val thresholdSel = (spinThreshold.selectedItem as String).toFloat()
 
         // Validate: seg FPS must be <= cls FPS. The sliders enforce this, but
@@ -502,8 +510,14 @@ class VideoActivity : AppCompatActivity() {
                     val estimatedPendingMax = calculateMaxPending(segStep, step)
                     val estimatedPendingMemKiB = estimatedPendingMax * padSide * padSide * 3 / 1024
                     val estimatedCsvKiB = (nSeg * 80 + nFrames * 120) / 1024  // rough bytes/row
-                    val estimatedSegInferences = nSeg
+                    val directModel = pipeline.modelOption == ModelOption.EARLY_ROI
+                    val estimatedSegInferences = if (directModel) 0 else nSeg
                     val estimatedClsInferences = nFrames
+                    val inferenceEstimate = if (directModel) {
+                        "$nFrames direct"
+                    } else {
+                        "$estimatedSegInferences seg + $estimatedClsInferences cls"
+                    }
 
                     AppLog.log(
                         "params: analysisDecode=${decodeW}x${decodeH} " +
@@ -516,7 +530,7 @@ class VideoActivity : AppCompatActivity() {
                     )
                     AppLog.log(
                         "estimate: duration=${"%.1f".format(durationSec)}s frames=$nTotal " +
-                            "seg=$estimatedSegInferences cls=$estimatedClsInferences " +
+                            "inferences=$inferenceEstimate " +
                             "maxPending=$estimatedPendingMax (~${estimatedPendingMemKiB}KiB) " +
                             "csv/~${estimatedCsvKiB}KiB"
                     )
@@ -531,7 +545,7 @@ class VideoActivity : AppCompatActivity() {
                             if (!destroyed) {
                                 txtTimings.text =
                                     "Long video (${"%.0f".format(durationSec / 60)}min, ~$nTotal frames)\n" +
-                                    "Estimated: $estimatedSegInferences seg + $estimatedClsInferences cls inferences\n" +
+                                    "Estimated: $inferenceEstimate inferences\n" +
                                     "Memory: ~${estimatedPendingMemKiB}KiB pending + ~${estimatedCsvKiB}KiB CSV\n" +
                                     "Processing will continue — if it fails, try lower fps or trim the video."
                             }
@@ -552,10 +566,14 @@ class VideoActivity : AppCompatActivity() {
                     val predictionsFile = File(dir, "predictions.csv")
                     val predictionWriter = PredictionCsvWriter(predictionsFile)
                     val segMasks = SegMaskWindow()
-                    AppLog.optimization(
-                        "seg mask window: retaining only 2 most recent ${pipeline.segSize}x${pipeline.segSize} " +
-                            "probability masks (~${2 * pipeline.segSize * pipeline.segSize * 4 / 1024} KiB)"
-                    )
+                    if (directModel) {
+                        AppLog.log("early ROI: one inference per sampled frame; no mask window or second classifier")
+                    } else {
+                        AppLog.optimization(
+                            "seg mask window: retaining only 2 most recent ${pipeline.segSize}x${pipeline.segSize} " +
+                                "probability masks (~${2 * pipeline.segSize * pipeline.segSize * 4 / 1024} KiB)"
+                        )
+                    }
                     val pending = ArrayDeque<PendingFrame>()
                     val sums = mutableMapOf<String, Double>()
                     val counts = mutableMapOf<String, Int>()
@@ -587,8 +605,33 @@ class VideoActivity : AppCompatActivity() {
                     fun normalizeEllipse(ellipse: EllipseParams?): EllipseParams? =
                         ellipse?.normalized(padSide, padSide)
 
-                    fun processCls(frame: PendingFrame) {
+                    fun processCls(
+                        frame: PendingFrame,
+                        direct: Pipeline.DirectFramePrediction? = null,
+                    ) {
                         val idx = frame.index
+                        if (direct != null) {
+                            predictionWriter.writeSeg(
+                                SegPrediction(idx, frame.ptsUs, direct.ellipse)
+                            )
+                            predictionWriter.writeCls(
+                                ClsPrediction(
+                                    idx,
+                                    frame.ptsUs,
+                                    direct.ellipse,
+                                    direct.crop,
+                                    direct.probability,
+                                )
+                            )
+                            segCount++
+                            clsCount++
+                            updateAnalysisProgress()
+                            AppLog.log(
+                                "direct frame idx=$idx ptsUs=${frame.ptsUs} " +
+                                    "cls=${direct.probability} elapsed=${elapsedS()}s"
+                            )
+                            return
+                        }
                         var t = System.nanoTime()
                         val k = (idx / segStep).toInt()
                         val a = ((idx - k.toLong() * segStep).toFloat() / segStep).coerceIn(0f, 1f)
@@ -705,7 +748,12 @@ class VideoActivity : AppCompatActivity() {
                                     )
                                 }
 
-                                if (isSeg) {
+                                var direct: Pipeline.DirectFramePrediction? = null
+                                if (isSeg && directModel) {
+                                    val t = System.nanoTime()
+                                    direct = pipeline.directPredictSquare(work)
+                                    acc("early ROI @${pipeline.directSize} (CLAHE+ONNX)", sums, counts, t)
+                                } else if (isSeg) {
                                     val k = (idx / segStep).toInt()
                                     var t = System.nanoTime()
                                     val frameProb = pipeline.segProbModelInput(work)
@@ -740,9 +788,14 @@ class VideoActivity : AppCompatActivity() {
                                 }
 
                                 if (isCls) {
+                                    if (directModel && direct == null) {
+                                        throw VideoError.AnalysisFailed(
+                                            IllegalStateException("Direct frame $idx has no five-output prediction")
+                                        )
+                                    }
                                     val frame = PendingFrame(idx, ptsUs, work)
                                     if (isSeg) {
-                                        processCls(frame)
+                                        processCls(frame, direct)
                                     } else {
                                         // Runtime guard: fail if pending queue grows beyond safe limit.
                                         // This catches cases where the pre-estimation was wrong

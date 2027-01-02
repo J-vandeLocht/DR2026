@@ -1,5 +1,6 @@
 # Android model assets — ignore .onnx files but keep the README
 android/app/src/main/assets/*.onnx
+android/app/src/main/assets/*.onnx.json
 android/app/src/main/assets/*_int8.onnx
 
 # Analysis and project directories
