@@ -9,8 +9,12 @@ validates on `fold==i & split=="val"`), same albumentations transforms
 Dice/BCE losses, one run per fold with seed 42 -- so the results are directly
 comparable to the old defaults.
 
-**Only two scripts are callable** (everything else in this package just assists
-them):
+The five-output EfficientNet ellipse/classification experiment is documented
+separately in [`ellipse_cls/README.md`](ellipse_cls/README.md); it does not change
+the original grids below.
+
+**The two original grid scripts are callable** (everything else in this package
+just assists them):
 
 ```bash
 # 1. seg grid search: UNet++ vs UNet, each with EfficientNet B4@768 (the old
@@ -28,7 +32,8 @@ python -u -m preproc_experiments.run_cls_grid --seg_config unetpp_b0_128
 #       eval/<seg_config>/<cls_config>/<variant>/}
 ```
 
-Shell wrappers for SLURM: `scripts/preproc_seg_grid.sh`, `scripts/preproc_cls_grid.sh`.
+Shell wrappers for SLURM: `scripts/preproc_seg_grid.sh`, `scripts/preproc_cls_grid.sh`,
+and `scripts/preproc_ellipse_real_a40.sh` (one-fold real direct-model benchmark).
 Useful flags: `--folds 0 1` (quick first pass; default is all 5 folds),
 `--only unetpp_b0_128,unet_b0_128`, `--mode normal` (disable the lens swap;
 `special` is the default), `--epochs` (default 50 seg / 10 cls), `--patience` (default 0 = off), `--no-train`
