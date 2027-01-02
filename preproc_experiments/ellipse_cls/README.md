@@ -135,12 +135,14 @@ The default models are:
 
 - `baseline`: the existing training/crop code with **UNet-B0 at 128×128**, largest-CC/ellipse fitting, and **EfficientNet-B0 at 128×128**;
 - `moments_b0_128` and `moments_b0_256`: internal-mask moments with global classification;
-- `moments_roi_b0_256`: moments with final-feature ROI classification;
+- `moments_roi_b0_128` and `moments_roi_b0_256`: moments with final-feature ROI classification;
 - `early_roi_b0_128` and `early_roi_b0_256`: the selected early-ROI/adapter architecture;
 - `early_roi_b1_256` and `early_roi_b2_256`: larger backbones;
 - `early_roi_b2_384`: larger backbone and input resolution.
 
-`early_roi_b1_384` is also implemented and can be selected explicitly. Pooled/flattened heads and the loss-weight grids are not in the default run because the synthetic experiments already showed that they were poor uses of time. Use `--models baseline,early_roi_b0_128,early_roi_b2_384` to select a subset.
+`early_roi_b1_384` and `moments_roi_b0_128` are also implemented and can be selected explicitly. The 128×128 final-feature ROI model is valid, but its final EfficientNet map is only 4×4 before the 4×4 ROI alignment, whereas the 256×256 model has an 8×8 final map. Pooled/flattened heads and the loss-weight grids are not in the default run because the synthetic experiments already showed that they were poor uses of time. Use `--models baseline,early_roi_b0_128,early_roi_b2_384` to select a subset.
+
+Pure five-value regression remains available as the `single` ablation, but it was not competitive in the synthetic experiments. Pooled direct regression at 128×128 reached approximately 0.9480 IoU versus 0.9972 for the baseline; flattened spatial heads reached only about 0.956, and stride-8 variants were unstable. Thus, directly regressing four ellipse coordinates and one logit from pooled features was empirically a poor option, not a mathematical impossibility. The selected external five-output models instead compute an internal 64×64 mask and differentiable moments before the classification head.
 
 Direct models default to 40 geometry epochs and 30 classifier epochs. The baseline defaults to 50 segmentation epochs and 10 classifier epochs, using the existing project optimizers and normal (non-lens-swap) mode. All direct variants use the staged disjoint trainer; no pseudo-labels are created.
 
@@ -179,6 +181,42 @@ DRY_RUN=1 bash scripts/preproc_ellipse_real_a40.sh
 Smoke mode uses one epoch, limited data, no AMP/pretrained weights, and writes to `tmp/ellipse_real_smoke` by default. The full grid may exceed the supplied one-hour limit; reduce `MODELS` or the epoch variables, or increase `#SBATCH --time` before submitting. `DRY_RUN=1` prints the exact Python command without activating conda or starting training.
 
 The wrapper prefers `SLURM_SUBMIT_DIR` over `BASH_SOURCE`, because SLURM may execute a spooled copy of the script. It also accepts a `REPO_ROOT` override and checks for `preproc_experiments/ellipse_cls/run_real.py` before activating conda, printing the resolved repository path in the job output.
+
+### Final five-fold comparison on A40short
+
+Submit the selected six-model comparison with:
+
+```bash
+sbatch scripts/preproc_ellipse_real_a40short_5fold.sh
+```
+
+The script requests one `A40short` GPU for eight hours and defaults to folds `0,1,2,3,4` and exactly:
+
+```text
+baseline,moments_b0_128,early_roi_b0_128,early_roi_b0_256,moments_roi_b0_256,moments_roi_b0_128
+```
+
+The multi-fold driver first trains or reuses baseline segmentation checkpoints for every home fold represented in the informative split (all five for the final run) in one shared asset directory. It then generates each informative frame's crops with the segmentation model for that frame's home fold. Fallback cropping is explicitly disabled. A completion marker is written only after all required home folds finish; missing checkpoints, fallback models, or incomplete crop assets are errors. Each outer fold subsequently reuses those shared assets for its baseline classifier and evaluation, while every direct model trains independently on that fold's disjoint ellipse/classification splits. Overriding `FOLDS` changes the outer comparison folds, not the required home-fold asset coverage.
+
+Outputs are written incrementally:
+
+- `fold_<n>/`: the existing per-fold checkpoints, metrics, predictions, and plot;
+- `results.csv` and `results.json`: combined per-fold rows with a `fold` column;
+- `summary.csv` and `summary.json`: per-model unweighted fold means, sample standard deviations (`ddof=1`), metric counts, and completion status;
+- `runtime_tradeoff.png`: mean runtime-versus-PR-AUC/ROC-AUC plot, labeled partial until all requested model/fold rows exist;
+- `status.json`: completed and missing models for each fold.
+
+`REUSE_EXISTING=1` is the default so an interrupted eight-hour job can be resubmitted without retraining completed checkpoints. Use `REUSE_EXISTING=0` to retrain, `FOLDS` or `MODELS` to override the grid, `DRY_RUN=1 bash scripts/preproc_ellipse_real_a40short_5fold.sh` to print the command, and `SMOKE=1` for a limited two-fold path check. Smoke metrics are not comparable. Five folds with these epoch settings may still exceed eight hours; completed checkpoints make a further resume possible.
+
+The equivalent Python entry point is:
+
+```bash
+python -u -m preproc_experiments.ellipse_cls.run_real \
+  --out-dir preproc_experiments/results/ellipse_real_5fold \
+  --folds 0,1,2,3,4 \
+  --models baseline,moments_b0_128,early_roi_b0_128,early_roi_b0_256,moments_roi_b0_256,moments_roi_b0_128 \
+  --train-device cuda --amp --reuse-existing
+```
 
 ### CPU evaluation and timing
 
@@ -219,6 +257,8 @@ tmp/venv/bin/pip install torch==2.16.0 torchvision==0.29.2 \
   --index-url https://download.pytorch.org/whl/cpu
 tmp/venv/bin/pip install -r preproc_experiments/ellipse_cls/requirements.txt
 ```
+
+NumPy and PyTorch seeds are fixed for each run, but `seed_everything` explicitly calls `torch.use_deterministic_algorithms(False)`. CUDA/cuDNN execution is therefore allowed to be nondeterministic, and `CUBLAS_WORKSPACE_CONFIG` is not required. This avoids the CuBLAS determinism warnings; repeated GPU runs and runtimes should not be expected to match bitwise.
 
 Run the development configuration without test evaluation:
 

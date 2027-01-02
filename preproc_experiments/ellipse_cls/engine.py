@@ -22,7 +22,7 @@ from .synthetic import CropDataset, SyntheticDataset, _image_tensor
 def seed_everything(seed):
     np.random.seed(seed)
     torch.manual_seed(seed)
-    torch.use_deterministic_algorithms(True, warn_only=True)
+    torch.use_deterministic_algorithms(False)
 
 
 def dataset_prior(dataset):

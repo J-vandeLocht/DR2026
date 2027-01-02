@@ -1,9 +1,15 @@
-r"""One-fold real-data benchmark with GPU training and CPU-only evaluation/timing.
+r"""Real-data benchmark with GPU training and CPU-only evaluation/timing.
 
 Default full run on an A40:
     python -u -m preproc_experiments.ellipse_cls.run_real \
       --out-dir preproc_experiments/results/ellipse_real --fold 0 \
       --train-device cuda --amp --cpu-threads 16 --num-workers 8
+
+Cross-fitted multi-fold comparison with per-fold results and mean/std summaries:
+    python -u -m preproc_experiments.ellipse_cls.run_real \
+      --out-dir preproc_experiments/results/ellipse_real_5fold \
+      --folds 0,1,2,3,4 --models baseline,moments_b0_128,early_roi_b0_128 \
+      --train-device cuda --amp --reuse-existing
 
 Quick path check (metrics are not comparable when --max-* limits are used):
     python -u -m preproc_experiments.ellipse_cls.run_real \
@@ -50,6 +56,7 @@ from .real_train import save_direct_real_checkpoint, train_direct_real
 DIRECT_SPECS = {
     "moments_b0_128": ("efficientnet-b0", 128, "moments"),
     "moments_b0_256": ("efficientnet-b0", 256, "moments"),
+    "moments_roi_b0_128": ("efficientnet-b0", 128, "moments_roi"),
     "moments_roi_b0_256": ("efficientnet-b0", 256, "moments_roi"),
     "early_roi_b0_128": ("efficientnet-b0", 128, "moments_roi_early"),
     "early_roi_b0_256": ("efficientnet-b0", 256, "moments_roi_early"),
@@ -69,6 +76,8 @@ DEFAULT_MODELS = (
 class RealBenchmarkConfig:
     out_dir: str = "preproc_experiments/results/ellipse_real"
     fold: int = 0
+    folds: tuple = field(default_factory=tuple)
+    baseline_assets_dir: str = ""
     models: tuple = field(default_factory=lambda: DEFAULT_MODELS)
     ann_csv: str = "cropping/annotations_cropping_2025.csv"
     seg_splits_csv: str = "cropping/split_cropping_5fold_paxos2025_from_q5v3.csv"
@@ -201,15 +210,21 @@ def _cost_fields(cost):
 
 def _train_baseline(cfg, device, log):
     out_dir = Path(cfg.out_dir)
+    assets_dir = Path(cfg.baseline_assets_dir) if cfg.baseline_assets_dir else None
+    asset_root = assets_dir if assets_dir is not None else out_dir
     model_cfg = build_baseline_config(cfg)
-    seg_dir = out_dir / "models" / "baseline" / "seg"
+    seg_dir = asset_root / "models" / "baseline" / "seg"
     cls_dir = out_dir / "models" / "baseline" / "cls"
-    crops_dir = out_dir / "crops" / "baseline"
+    crops_dir = asset_root / "crops" / "baseline"
     seg_checkpoint = seg_dir / f"seg_fold_{cfg.fold}.pth"
     cls_checkpoint = cls_dir / f"cls_fold_{cfg.fold}.pth"
     seg_info = None
     cls_info = None
-    if cfg.reuse_existing and seg_checkpoint.exists():
+    if assets_dir is not None:
+        if not seg_checkpoint.exists():
+            raise RuntimeError(f"Shared baseline assets are missing {seg_checkpoint}")
+        log(f"Reusing shared baseline segmentation checkpoint {seg_checkpoint}")
+    elif cfg.reuse_existing and seg_checkpoint.exists():
         log(f"Reusing baseline segmentation checkpoint {seg_checkpoint}")
     else:
         seg_info = train_seg(
@@ -218,7 +233,17 @@ def _train_baseline(cfg, device, log):
             amp=cfg.amp, num_workers=cfg.num_workers, device=device,
             seed=cfg.seed, log=log)
     cc_dir = crops_dir / "cc_ellipse"
-    if not (cfg.reuse_existing and cc_dir.exists() and any(cc_dir.rglob("*.png"))):
+    crops_exist = cc_dir.exists() and any(cc_dir.rglob("*.png"))
+    if assets_dir is not None:
+        marker = crops_dir / "cross_fit_complete.json"
+        if not marker.exists():
+            raise RuntimeError(f"Shared baseline crops are incomplete; missing {marker}")
+        completion = json.loads(marker.read_text())
+        if (not completion.get("complete") or completion.get("allow_fallback") is not False
+                or cfg.fold not in completion.get("folds", [])):
+            raise RuntimeError(f"Shared baseline crops do not cover fold {cfg.fold} without fallback: {marker}")
+        log(f"Reusing shared cross-fitted baseline crops in {cc_dir}")
+    elif not (cfg.reuse_existing and crops_exist):
         crop_informative_frames(
             model_cfg, seg_dir, cfg.info_split_csv, cfg.info_img_dir, crops_dir,
             swap=False, folds=(cfg.fold,), batch_size=cfg.batch_size,
@@ -462,6 +487,10 @@ def parse_args(argv=None):
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--out-dir", default=defaults.out_dir)
     parser.add_argument("--fold", type=int, default=defaults.fold)
+    parser.add_argument("--folds", default="",
+                        help="Comma-separated folds for a cross-fitted multi-fold comparison")
+    parser.add_argument("--baseline-assets-dir", default=defaults.baseline_assets_dir,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--models", default=",".join(DEFAULT_MODELS),
                         help=f"Comma-separated subset of baseline,{','.join(DIRECT_SPECS)}")
     parser.add_argument("--ann-csv", default=defaults.ann_csv)
@@ -504,9 +533,20 @@ def parse_args(argv=None):
     return parser.parse_args(argv)
 
 
+def config_from_args(argv=None):
+    cfg = RealBenchmarkConfig(**vars(parse_args(argv)))
+    if isinstance(cfg.folds, str):
+        cfg.folds = tuple(int(value.strip()) for value in cfg.folds.split(",") if value.strip())
+    if len(set(cfg.folds)) != len(cfg.folds) or any(fold < 0 for fold in cfg.folds):
+        raise ValueError("--folds must contain unique, non-negative fold indices")
+    return cfg
+
+
 def main(argv=None):
-    args = parse_args(argv)
-    cfg = RealBenchmarkConfig(**vars(args))
+    cfg = config_from_args(argv)
+    if cfg.folds:
+        from .real_5fold import run_real_folds_benchmark
+        return run_real_folds_benchmark(cfg)
     return run_real_benchmark(cfg)
 
 

@@ -79,9 +79,10 @@ def _mask_variants(prob_full):
 
 def crop_informative_frames(seg_cfg: PreprocConfig, seg_models_dir, split_csv, input_dir, out_dir,
                             swap=False, k=10, folds=(0, 1, 2, 3, 4), batch_size=16, device=None,
-                            seed=42, log=print):
+                            seed=42, log=print, allow_fallback=True):
     """Crop every labeled raw frame with its own val-fold seg model into
-    <out_dir>/<variant>/<label>/<filename> (and <variant>_swap/... if swap)."""
+    <out_dir>/<variant>/<label>/<filename> (and <variant>_swap/... if swap).
+    If allow_fallback is false, every home fold must have its own checkpoint."""
     device = device or torch.device("cuda" if torch.cuda.is_available() else "cpu")
     out_dir = Path(out_dir)
     input_dir = Path(input_dir)
@@ -106,14 +107,20 @@ def crop_informative_frames(seg_cfg: PreprocConfig, seg_models_dir, split_csv, i
             ckpt = find_fold_checkpoint(seg_models_dir, "seg_", fold)
             models[fold] = load_seg_model(ckpt, device)  # arch from the sidecar: unet or unetpp
         except FileNotFoundError:
+            if not allow_fallback:
+                raise
             log(f"WARNING: no seg checkpoint for fold {fold} in {seg_models_dir} -- frames of "
                 f"that home fold will be cropped with the fold-{folds[0]} model instead")
     if not models:
         raise RuntimeError(f"no seg checkpoints for folds {folds} in {seg_models_dir} -- "
                            f"run run_seg_grid first")
     fallback = models[folds[0]] if folds[0] in models else models[sorted(models)[0]]
-    log(f"loaded seg fold models for folds {sorted(models)} from {seg_models_dir} on {device} "
-        f"(missing home folds fall back to fold {sorted(models)[0]})")
+    if allow_fallback:
+        log(f"loaded seg fold models for folds {sorted(models)} from {seg_models_dir} on {device} "
+            f"(missing home folds fall back to fold {sorted(models)[0]})")
+    else:
+        log(f"loaded seg fold models for folds {sorted(models)} from {seg_models_dir} on {device} "
+            "(fallback disabled)")
 
     labels = sorted({frame_label[p.name] for p in files})
     for variant in VARIANTS + (tuple(f"{v}_swap" for v in VARIANTS) if swap else ()):
@@ -127,7 +134,7 @@ def crop_informative_frames(seg_cfg: PreprocConfig, seg_models_dir, split_csv, i
         group = [p for p in files if frame_fold[p.name] == fold]
         if not group:
             continue
-        model = models.get(fold, fallback)  # single-fold runs: crop every frame with the available model
+        model = models.get(fold, fallback) if allow_fallback else models[fold]
         written = skipped = 0
         for start in tqdm(range(0, len(group), batch_size), desc=f"fold_{fold}", leave=False):
             batch = []

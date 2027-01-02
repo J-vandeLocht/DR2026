@@ -20,7 +20,7 @@ def _pareto(frame, metric):
     return points
 
 
-def plot_real_tradeoff(frame, out_path):
+def plot_real_tradeoff(frame, out_path, title=None):
     """Plot CPU runtime against PR-AUC and ROC-AUC with labels and Pareto frontiers."""
     out_path = Path(out_path)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -48,7 +48,7 @@ def plot_real_tradeoff(frame, out_path):
         axis.grid(alpha=0.25)
         if len(points) > 1:
             axis.legend(frameon=False, loc="lower right")
-    fig.suptitle("One-fold real-data model tradeoff (higher metric and lower runtime are better)")
+    fig.suptitle(title or "One-fold real-data model tradeoff (higher metric and lower runtime are better)")
     fig.tight_layout()
     fig.savefig(out_path, dpi=170)
     plt.close(fig)
